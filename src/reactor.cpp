@@ -30,13 +30,13 @@ Reactor::Reactor(int port): pool(4){// 构造函数，初始化服务器4线程
 
     // 2. 把服务器 fd 加进去
     epoll_event ev{};
-    ev.events = EPOLLIN;// 监听可读事件
+    ev.events = EPOLLIN | EPOLLET;// 监听可读事件
     ev.data.fd = sockfd;// 关联服务器 fd
     epoll_ctl(epfd, EPOLL_CTL_ADD, sockfd, &ev);// 把服务器 fd 加入 epoll 监听
 
     // 把事件 fd 加入 epoll 监听
     epoll_event ev_wakeup{};
-    ev_wakeup.events = EPOLLIN;// 监听可读事件
+    ev_wakeup.events = EPOLLIN | EPOLLET;// 监听可读事件
     ev_wakeup.data.fd = wakeupFd;// 关联事件 fd
     epoll_ctl(epfd, EPOLL_CTL_ADD, wakeupFd, &ev_wakeup);// 把事件 fd 加入 epoll 监听
    
@@ -54,7 +54,6 @@ void Reactor:: run(){
         for (int i = 0; i < n; i++) {// 遍历发生事件的 fd
             int fd = events[i].data.fd;// 只获取发生事件的 fd
 
-            
             if (fd != sockfd && (events[i].events & (EPOLLERR | EPOLLHUP))) {// 客户端发生错误或挂起，关闭连接
                 closeConnection(fd);
                 continue;
@@ -76,11 +75,6 @@ void Reactor:: run(){
                     handleWrite(fd);
                 }
             }
-
-
-            
-           
-            
         }
     }
 }
@@ -113,7 +107,7 @@ void Reactor:: handleAccept(){
         // 创建连接对象并保存
         conns[connfd] = make_shared<Connection>(connfd);
         epoll_event ev_client{};
-        ev_client.events = EPOLLIN;
+        ev_client.events = EPOLLIN | EPOLLET;
         ev_client.data.fd = connfd;
 
         epoll_ctl(epfd, EPOLL_CTL_ADD, connfd, &ev_client);
@@ -147,7 +141,7 @@ void Reactor::handleWrite(int fd){// 处理可写事件，发送数据给客户�
     //写完了，取消监听
     if(conn->writebuffer.empty()){
         epoll_event ev{};
-        ev.events = EPOLLIN;// 只监听可读事件
+        ev.events = EPOLLIN | EPOLLET;// 只监听可读事件
         ev.data.fd = fd;
         epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);// 修改 epoll 监听，取消写事件
     }   
@@ -193,21 +187,29 @@ void Reactor::handleRead(int fd){
     }
     //处理buffer中的数据
     size_t pos;// 处理完整的请求
-    while((pos = conn->buffer.find('\n')) != string::npos){
-        string msg = conn->buffer.substr(0, pos);
-        conn->buffer.erase(0, pos + 1);
+    while((pos = conn->buffer.find("\r\n\r\n")) != string::npos){
+        string request = conn->buffer.substr(0, pos + 4);// 提取完整的请求
+        conn->buffer.erase(0, pos + 4);
         
-        cout<<"完整消息："<<msg<<endl;
+        cout<<"完整消息："<<request<<endl;
         int client_fd = fd;// 处理这个请求，模拟业务逻辑
         //把处理请求的任务提交给线程池
-        pool.addTask([this,client_fd,msg]{
+        pool.addTask([this,client_fd,request]{
             auto tid = std::this_thread::get_id();// 获取当前线程 ID
 
             std::cout << "[START] thread: " << tid 
-            << " msg: " << msg << std::endl;
+            << " request: " << request << std::endl;
 
             //模拟业务处理
-            string response = "Echo: " + msg + "\n";
+            string body = "<html><body><h1>Hello, HTTP!</h1></body></html>";
+            string response;
+            response += "HTTP/1.1 200 OK\r\n";
+            response += "Content-Type: text/html\r\n";
+            response += "Content-Length: " + to_string(body.size()) + "\r\n";
+            response += "\r\n";
+            response += body;
+
+            
             this->addTask([this,client_fd,response]{// 把发送响应的任务提交给 Reactor 处理，发送响应给客户端
                 auto tid = std::this_thread::get_id();// 获取当前线程 ID
 
@@ -223,17 +225,17 @@ void Reactor::handleRead(int fd){
                 //修改 epoll 监听，增加写事件
                 epoll_event ev{};
                 if (!conn->writebuffer.empty()) {
-                     ev.events = EPOLLIN | EPOLLOUT;//有数据才监听可写事件，否则只监听可读事件
+                     ev.events = EPOLLIN | EPOLLOUT | EPOLLET;//有数据才监听可写事件，否则只监听可读事件
                 }
                 else {
-                    ev.events = EPOLLIN;
+                    ev.events = EPOLLIN | EPOLLET;
                 }
                 ev.data.fd = client_fd;
 
                 epoll_ctl(epfd, EPOLL_CTL_MOD, client_fd, &ev);
             });// 把发送响应的任务提交给线程池
             std::cout << "[END]   thread: " << tid 
-            << " msg: " << msg << std::endl;
+            << " request: " << request << std::endl;
 
         });// 线程池会处理这个任务，发送响应给客户端
 
