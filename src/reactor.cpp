@@ -1,5 +1,6 @@
 #include "reactor.h"
 #include "utils.h"
+#include "http_request.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -193,6 +194,13 @@ void Reactor::handleRead(int fd){
         
         cout<<"完整消息："<<request<<endl;
         int client_fd = fd;// 处理这个请求，模拟业务逻辑
+        HttpRequest req = parseRequest(request);// 解析 HTTP 请求，提取方法、路径、版本和头部信息
+        cout << req.method << endl;
+        cout << req.path << endl;
+        cout << req.version << endl;
+        for (auto& [k, v] : req.headers) {// 输出请求头部信息
+            cout << k << " : " << v << endl;
+        }
         //把处理请求的任务提交给线程池
         pool.addTask([this,client_fd,request]{
             auto tid = std::this_thread::get_id();// 获取当前线程 ID
@@ -208,6 +216,7 @@ void Reactor::handleRead(int fd){
             response += "Content-Length: " + to_string(body.size()) + "\r\n";
             response += "\r\n";
             response += body;
+           
 
             
             this->addTask([this,client_fd,response]{// 把发送响应的任务提交给 Reactor 处理，发送响应给客户端
