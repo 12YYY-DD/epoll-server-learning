@@ -21,7 +21,7 @@ public:
 private:
     int sockfd;// 服务器 fd
     int epfd;// epoll fd
-    ThreadPool pool;
+    ThreadPool pool;// 线程池
     map<int, shared_ptr<Connection>> conns;// fd 到连接对象的映射
     queue<function<void()>> pendingTasks;// 待执行的任务队列
     mutex taskMutex;// 任务队列的互斥锁

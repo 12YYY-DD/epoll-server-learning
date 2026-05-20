@@ -1,6 +1,7 @@
 #include "reactor.h"
 #include "utils.h"
 #include "http_request.h"
+#include "http_response.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -209,14 +210,16 @@ void Reactor::handleRead(int fd){
             << " request: " << request << std::endl;
 
             //模拟业务处理
-            string body = "<html><body><h1>Hello, HTTP!</h1></body></html>";
-            string response;
-            response += "HTTP/1.1 200 OK\r\n";
-            response += "Content-Type: text/html\r\n";
-            response += "Content-Length: " + to_string(body.size()) + "\r\n";
-            response += "\r\n";
-            response += body;
-           
+            HttpResponse resp;
+            resp.setStatus(200, "OK");
+            resp.setHeader("Content-Type", "text/html");// 设置响应头部信息
+            resp.setBody(
+                "<html><body>"
+                "<h1>Hello, HTTP_Server!</h1>"
+                "</body></html>"
+            );
+            string response = resp.toString();// 把 HTTP 响应转换成字符串，包含状态行、头部和空行以及响应体
+            cout << "response: " << response << endl;
 
             
             this->addTask([this,client_fd,response]{// 把发送响应的任务提交给 Reactor 处理，发送响应给客户端

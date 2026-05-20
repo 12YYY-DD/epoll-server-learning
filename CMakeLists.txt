@@ -15,4 +15,5 @@ add_executable(server
     src/utils.cpp
     src/threadpool.cpp
     src/http_request.cpp
+    src/http_response.cpp
 )
