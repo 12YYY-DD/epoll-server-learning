@@ -1,37 +1,52 @@
 #pragma once
-#include <map>
-#include <queue>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <functional>
-#include <mutex>    
-#include <sys/eventfd.h>
 #include <memory>
+#include <mutex>
+#include <queue>
+#include <unordered_map>
 
-#include "threadpool.h"
 #include "connection.h"
-
-
-using namespace std;
+#include "threadpool.h"
 
 class Reactor {
 public:
-    Reactor(int port);// 构造函数，初始化服务器
-    void run();// 运行服务器，进入事件循环
-    void addTask(function<void()> task);// 添加任务到线程池
-    void handlePendingTasks();// 处理待执行的任务
-private:
-    int sockfd;// 服务器 fd
-    int epfd;// epoll fd
-    ThreadPool pool;// 线程池
-    map<int, shared_ptr<Connection>> conns;// fd 到连接对象的映射
-    queue<function<void()>> pendingTasks;// 待执行的任务队列
-    mutex taskMutex;// 任务队列的互斥锁
-    int wakeupFd;// 用于唤醒 epoll_wait 的事件 fd
+    explicit Reactor(int port, size_t workerThreads = 4);
+    ~Reactor();
 
+    Reactor(const Reactor&) = delete;
+    Reactor& operator=(const Reactor&) = delete;
+
+    void run();
+    void stop();
+    void addTask(std::function<void()> task);
+
+private:
+    int sockfd = -1;
+    int epfd = -1;
+    int wakeupFd = -1;
+    uint64_t nextConnId = 1;
+    std::atomic<bool> running{false};
+
+    std::unordered_map<int, std::shared_ptr<Connection>> conns;
+    std::queue<std::function<void()>> pendingTasks;
+    std::mutex taskMutex;
+    std::chrono::steady_clock::time_point lastTimeoutCheck;
+
+    // 声明在最后，确保即使在异常栈展开时也会最先停止工作线程，避免 UAF
+    ThreadPool pool;
+
+    void wakeup();
     void handleAccept();
     void handleRead(int fd);
-    void closeConnection(int fd);
     void handleWrite(int fd);
-    void handleWakeup();// 处理事件 fd 的可读事件，说明有新任务了
-    void checkTimeouts();// 定期检查连接的超时情况，关闭超时的连接
+    void handleWakeup();
+    void handlePendingTasks();
+    void flushWriteBuffer(const std::shared_ptr<Connection>& conn);
+    void updateEpollWrite(const std::shared_ptr<Connection>& conn, bool enableWrite);
+    void closeConnection(int fd);
+    void checkTimeouts();
 };
-

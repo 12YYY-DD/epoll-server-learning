@@ -1,299 +1,428 @@
 #include "reactor.h"
-#include "utils.h"
+
 #include "http_request.h"
 #include "http_response.h"
+#include "utils.h"
 
-#include <unistd.h>
-#include <fcntl.h>
-#include <iostream>
 #include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <string>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+namespace {
 
-using namespace std;
-typedef uint64_t u64;
+constexpr int kMaxEvents = 1024;
+constexpr int kEpollTimeoutMs = 1000;
+constexpr int kConnTimeoutSec = 10;
 
-
-Reactor::Reactor(int port): pool(4){// 构造函数，初始化服务器4线程
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    setNonBlocking(sockfd);// 设置服务器 fd 为非阻塞模式
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = INADDR_ANY;
-    wakeupFd = eventfd(0, EFD_NONBLOCK);// 创建事件 fd，用于唤醒 epoll_wait
-    int opt = 1;
-    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));// 设置地址复用，避免重启服务器时绑定端口失败
-    bind(sockfd, (sockaddr*)&addr, sizeof(addr));
-    listen(sockfd, 10);
-
-    // 1. 创建 epoll
-    epfd = epoll_create(1);
-
-    // 2. 把服务器 fd 加进去
-    epoll_event ev{};
-    ev.events = EPOLLIN | EPOLLET;// 监听可读事件
-    ev.data.fd = sockfd;// 关联服务器 fd
-    epoll_ctl(epfd, EPOLL_CTL_ADD, sockfd, &ev);// 把服务器 fd 加入 epoll 监听
-
-    // 把事件 fd 加入 epoll 监听
-    epoll_event ev_wakeup{};
-    ev_wakeup.events = EPOLLIN | EPOLLET;// 监听可读事件
-    ev_wakeup.data.fd = wakeupFd;// 关联事件 fd
-    epoll_ctl(epfd, EPOLL_CTL_ADD, wakeupFd, &ev_wakeup);// 把事件 fd 加入 epoll 监听
-   
-
-    log("INFO", "Server started");
+std::string sysError(const std::string& what) {
+    return what + " failed: " + std::strerror(errno);
 }
 
-void Reactor:: run(){
-    epoll_event events[1024];
-    while (true) {
-        // 3. 等待事件
-        int n = epoll_wait(epfd, events, 1024, 1000);// 等待事件，超时时间 1000ms
-        checkTimeouts();// 定期检查连接的超时情况，关闭超时的连接
-        handlePendingTasks();// 处理待执行的任务
-        for (int i = 0; i < n; i++) {// 遍历发生事件的 fd
-            int fd = events[i].data.fd;// 只获取发生事件的 fd
+}  // namespace
 
-            if (fd != sockfd && (events[i].events & (EPOLLERR | EPOLLHUP))) {// 客户端发生错误或挂起，关闭连接
-                closeConnection(fd);
+Reactor::Reactor(int port, size_t workerThreads)
+    : lastTimeoutCheck(std::chrono::steady_clock::now()),
+      pool(workerThreads) {
+    sockfd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sockfd < 0) {
+        throw std::runtime_error(sysError("socket"));
+    }
+
+    int opt = 1;
+    if (::setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        ::close(sockfd);
+        throw std::runtime_error(sysError("setsockopt(SO_REUSEADDR)"));
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = INADDR_ANY;
+
+    if (::bind(sockfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(sockfd);
+        throw std::runtime_error(sysError("bind"));
+    }
+
+    if (::listen(sockfd, SOMAXCONN) < 0) {
+        ::close(sockfd);
+        throw std::runtime_error(sysError("listen"));
+    }
+
+    epfd = ::epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        ::close(sockfd);
+        throw std::runtime_error(sysError("epoll_create1"));
+    }
+
+    wakeupFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeupFd < 0) {
+        ::close(epfd);
+        ::close(sockfd);
+        throw std::runtime_error(sysError("eventfd"));
+    }
+
+    epoll_event ev{};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = sockfd;
+    if (::epoll_ctl(epfd, EPOLL_CTL_ADD, sockfd, &ev) < 0) {
+        ::close(wakeupFd);
+        ::close(epfd);
+        ::close(sockfd);
+        throw std::runtime_error(sysError("epoll_ctl(ADD sockfd)"));
+    }
+
+    epoll_event evWakeup{};
+    evWakeup.events = EPOLLIN | EPOLLET;
+    evWakeup.data.fd = wakeupFd;
+    if (::epoll_ctl(epfd, EPOLL_CTL_ADD, wakeupFd, &evWakeup) < 0) {
+        ::close(wakeupFd);
+        ::close(epfd);
+        ::close(sockfd);
+        throw std::runtime_error(sysError("epoll_ctl(ADD wakeupFd)"));
+    }
+
+    logMsg(LogLevel::INFO, "Server started on port " + std::to_string(port) +
+                               " with " + std::to_string(workerThreads) + " worker threads");
+}
+
+Reactor::~Reactor() {
+    running.store(false, std::memory_order_release);
+    // 1. 先停线程池并等待所有在途工作线程退出，确保不再有任何线程调用 addTask()
+    pool.shutdown();
+
+    // 2. 清空待处理任务并关闭所有活跃客户端连接
+    {
+        std::lock_guard<std::mutex> lock(taskMutex);
+        std::queue<std::function<void()>> empty;
+        std::swap(pendingTasks, empty);
+    }
+    for (auto& kv : conns) {
+        kv.second->closed = true;
+        ::close(kv.first);
+    }
+    conns.clear();
+
+    // 3. 释放内核资源 fd
+    if (wakeupFd >= 0) {
+        ::close(wakeupFd);
+        wakeupFd = -1;
+    }
+    if (sockfd >= 0) {
+        ::close(sockfd);
+        sockfd = -1;
+    }
+    if (epfd >= 0) {
+        ::close(epfd);
+        epfd = -1;
+    }
+    logMsg(LogLevel::INFO, "Server stopped cleanly");
+}
+
+void Reactor::stop() {
+    // 仅使用无锁原子写和 async-signal-safe 的 write()，可在信号处理函数中安全调用
+    running.store(false, std::memory_order_release);
+    wakeup();
+}
+
+void Reactor::wakeup() {
+    if (wakeupFd < 0) {
+        return;
+    }
+    uint64_t one = 1;
+    ssize_t n = ::write(wakeupFd, &one, sizeof(one));
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        // 避免在信号上下文做复杂操作，仅作静默忽略或由主循环兜底
+    }
+}
+
+void Reactor::run() {
+    running.store(true, std::memory_order_release);
+    epoll_event events[kMaxEvents];
+
+    while (running.load(std::memory_order_acquire)) {
+        int n = ::epoll_wait(epfd, events, kMaxEvents, kEpollTimeoutMs);
+        if (n < 0) {
+            if (errno == EINTR) {
                 continue;
             }
+            logMsg(LogLevel::ERROR, sysError("epoll_wait"));
+            break;
+        }
 
-            if(fd == wakeupFd){// 事件 fd 有事件，说明有新任务了
+        // 先处理已就绪的跨线程任务
+        handlePendingTasks();
+
+        for (int i = 0; i < n; ++i) {
+            int fd = events[i].data.fd;
+            uint32_t evFlags = events[i].events;
+
+            if (fd == wakeupFd) {
                 handleWakeup();
                 continue;
             }
 
-             if (fd == sockfd) {// 服务器 fd 有事件，说明有新连接
+            if (fd == sockfd) {
+                if (evFlags & (EPOLLERR | EPOLLHUP)) {
+                    logMsg(LogLevel::ERROR, "Listen socket error event");
+                    running.store(false, std::memory_order_release);
+                    break;
+                }
                 handleAccept();
+                continue;
             }
-            else {// 客户端有事件，说明有数据可读
-                if(events[i].events & EPOLLIN){
-                    handleRead(fd);
-                }
-                if(events[i].events & EPOLLOUT){
-                    handleWrite(fd);
-                }
+
+            if (evFlags & (EPOLLERR | EPOLLHUP)) {
+                closeConnection(fd);
+                continue;
             }
+
+            if (evFlags & EPOLLIN) {
+                handleRead(fd);
+            }
+            if (evFlags & EPOLLOUT) {
+                handleWrite(fd);
+            }
+        }
+
+        // 节流超时扫描：最多每秒执行一次，避免高并发下每次 epoll_wait 都全表遍历
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - lastTimeoutCheck).count() >= 1) {
+            checkTimeouts();
+            lastTimeoutCheck = now;
         }
     }
 }
 
-void Reactor:: addTask(function<void()> task){
+void Reactor::addTask(std::function<void()> task) {
     {
-        lock_guard<mutex> lock(taskMutex);
-        pendingTasks.push(task);
+        std::lock_guard<std::mutex> lock(taskMutex);
+        pendingTasks.push(std::move(task));
     }
-    //唤醒 Reactor 让它去处理待执行的任务
-    u64 one = 1;
-    write(wakeupFd, &one, sizeof(one));// 往事件 fd 写数据，唤醒 epoll_wait 让它去处理待执行的任务
+    wakeup();
 }
 
-
-void Reactor:: handleAccept(){
+void Reactor::handleAccept() {
     while (true) {
-        int connfd = accept(sockfd, nullptr, nullptr);
+        int connfd = ::accept4(sockfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (connfd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break; // 没有更多连接了
-            } 
-            else {
-                perror("accept");
+            if (errno == EINTR) {
+                continue;
+            }
+            if (isWouldBlock()) {
                 break;
             }
+            logMsg(LogLevel::ERROR, sysError("accept4"));
+            break;
         }
-        setNonBlocking(connfd);
-        cout << "new client: " << connfd << endl;
-        // 创建连接对象并保存
-        conns[connfd] = make_shared<Connection>(connfd);
-        epoll_event ev_client{};
-        ev_client.events = EPOLLIN | EPOLLET;
-        ev_client.data.fd = connfd;
 
-        epoll_ctl(epfd, EPOLL_CTL_ADD, connfd, &ev_client);
-        log("INFO", "new client fd=" + std::to_string(connfd));
+        uint64_t connId = nextConnId++;
+        auto conn = std::make_shared<Connection>(connfd, connId);
+        epoll_event evClient{};
+        evClient.events = EPOLLIN | EPOLLET;
+        evClient.data.fd = connfd;
+
+        if (::epoll_ctl(epfd, EPOLL_CTL_ADD, connfd, &evClient) < 0) {
+            logMsg(LogLevel::ERROR, sysError("epoll_ctl(ADD client)"));
+            ::close(connfd);
+            continue;
+        }
+
+        conns[connfd] = std::move(conn);
+        logMsg(LogLevel::DEBUG, "new client fd=" + std::to_string(connfd) +
+                                    " id=" + std::to_string(connId));
     }
 }
 
-void Reactor::handleWrite(int fd){// 处理可写事件，发送数据给客户端
-    auto it = conns.find(fd);// 查找连接对象
-    if(it == conns.end()){
-        log("ERROR", "client fd not found");
+void Reactor::updateEpollWrite(const std::shared_ptr<Connection>& conn, bool enableWrite) {
+    if (conn->closed || conn->writing == enableWrite) {
         return;
     }
-    auto conn = it->second;// 获取连接对象
+    epoll_event ev{};
+    ev.events = enableWrite ? (EPOLLIN | EPOLLOUT | EPOLLET) : (EPOLLIN | EPOLLET);
+    ev.data.fd = conn->fd;
+    if (::epoll_ctl(epfd, EPOLL_CTL_MOD, conn->fd, &ev) < 0) {
+        logMsg(LogLevel::ERROR, sysError("epoll_ctl(MOD client)"));
+        closeConnection(conn->fd);
+        return;
+    }
+    conn->writing = enableWrite;
+}
+
+void Reactor::flushWriteBuffer(const std::shared_ptr<Connection>& conn) {
+    if (!conn || conn->closed) {
+        return;
+    }
+
     while (!conn->writebuffer.empty()) {
-        ssize_t n = send(fd, conn->writebuffer.c_str(), conn->writebuffer.size(), 0);
-        if(n>0){
-            conn->writebuffer.erase(0, n);//删除已发送的数据
-        }
-        else if(n<0){
-            if(errno == EAGAIN || errno == EWOULDBLOCK){
-                break;//发送缓冲区满了，等下次可写事件再继续发送
-            } 
-            else{//发送出错，关闭连接
-                closeConnection(fd);
-                break;
+        ssize_t n = ::send(conn->fd, conn->writebuffer.data(), conn->writebuffer.size(), MSG_NOSIGNAL);
+        if (n > 0) {
+            conn->writebuffer.erase(0, static_cast<size_t>(n));
+            conn->lastActive = std::chrono::steady_clock::now();
+        } else if (n == 0) {
+            closeConnection(conn->fd);
+            return;
+        } else {
+            if (errno == EINTR) {
+                continue;
             }
+            if (isWouldBlock()) {
+                break;  // 内核发送缓冲满，留给 EPOLLOUT 继续发
+            }
+            closeConnection(conn->fd);
+            return;
         }
-        conn->lastActive = chrono::steady_clock::now();// 更新上次活跃时间
-    } 
-    //写完了，取消监听
-    if(conn->writebuffer.empty()){
-        epoll_event ev{};
-        ev.events = EPOLLIN | EPOLLET;// 只监听可读事件
-        ev.data.fd = fd;
-        epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);// 修改 epoll 监听，取消写事件
-    }   
+    }
+
+    // 仅在必要时修改 epoll 监听状态：一次直写发完且原先未监听写事件时，零次 epoll_ctl
+    if (!conn->writebuffer.empty()) {
+        updateEpollWrite(conn, true);
+    } else if (conn->writing) {
+        updateEpollWrite(conn, false);
+    }
 }
 
-void Reactor::handleWakeup(){// 处理事件 fd 的可读事件，说明有新任务了
-    u64 val;
-    read(wakeupFd, &val, sizeof(val));// 读掉事件 fd 中的数据，清除唤醒状态
-    handlePendingTasks();// 处理待执行的任务
-}
-
-void Reactor::handleRead(int fd){
+void Reactor::handleWrite(int fd) {
     auto it = conns.find(fd);
     if (it == conns.end()) {
-        log("ERROR", "fd not found");
+        return;
+    }
+    flushWriteBuffer(it->second);
+}
+
+void Reactor::handleWakeup() {
+    uint64_t val = 0;
+    // ET 模式下必须循环读到 EAGAIN 为止，确保彻底清除唤醒状态
+    while (true) {
+        ssize_t n = ::read(wakeupFd, &val, sizeof(val));
+        if (n > 0) {
+            continue;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (isWouldBlock()) {
+                break;
+            }
+            logMsg(LogLevel::ERROR, sysError("read(wakeupFd)"));
+        }
+        break;
+    }
+    handlePendingTasks();
+}
+
+void Reactor::handleRead(int fd) {
+    auto it = conns.find(fd);
+    if (it == conns.end()) {
         return;
     }
     auto conn = it->second;
-    //Connection* conn = conns[fd];// 获取连接对象
 
-    char buf[1024];
+    char buf[4096];
     while (true) {
-        
-        int len = recv(fd, buf, sizeof(buf), 0);
-
+        ssize_t len = ::recv(fd, buf, sizeof(buf), 0);
         if (len > 0) {
-            //不直接处理存起来
-            conn->buffer.append(buf, len);
-        }
-        else if (len == 0) {// 客户端关闭了连接
-            cout << "client closed: " << fd << endl;
+            conn->buffer.append(buf, static_cast<size_t>(len));
+            conn->lastActive = std::chrono::steady_clock::now();
+        } else if (len == 0) {
+            logMsg(LogLevel::DEBUG, "client closed fd=" + std::to_string(fd));
+            closeConnection(fd);
+            return;
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (isWouldBlock()) {
+                break;
+            }
             closeConnection(fd);
             return;
         }
-        else {// len < 0 出现错误
-            if (isWouldBlock()) {
-                break; // 数据读完了
-            } else {
-                closeConnection(fd);
-                return;
-            }
-        }
     }
-    //处理buffer中的数据
-    size_t pos;// 处理完整的请求
-    while((pos = conn->buffer.find("\r\n\r\n")) != string::npos){
-        string request = conn->buffer.substr(0, pos + 4);// 提取完整的请求
+
+    size_t pos = 0;
+    while ((pos = conn->buffer.find("\r\n\r\n")) != std::string::npos) {
+        std::string request = conn->buffer.substr(0, pos + 4);
         conn->buffer.erase(0, pos + 4);
-        
-        cout<<"完整消息："<<request<<endl;
-        int client_fd = fd;// 处理这个请求，模拟业务逻辑
-        HttpRequest req = parseRequest(request);// 解析 HTTP 请求，提取方法、路径、版本和头部信息
-        cout << req.method << endl;
-        cout << req.path << endl;
-        cout << req.version << endl;
-        for (auto& [k, v] : req.headers) {// 输出请求头部信息
-            cout << k << " : " << v << endl;
-        }
-        //把处理请求的任务提交给线程池
-        pool.addTask([this,client_fd,request]{
-            auto tid = std::this_thread::get_id();// 获取当前线程 ID
 
-            std::cout << "[START] thread: " << tid 
-            << " request: " << request << std::endl;
+        HttpRequest req = parseRequest(request);
+        logMsg(LogLevel::DEBUG, "req fd=" + std::to_string(fd) +
+                                    " " + req.method + " " + req.path + " " + req.version);
 
-            //模拟业务处理
+        // 捕获 weak_ptr 而非裸 fd，彻底避免异步执行期间 fd 关闭并被新连接复用导致串包（ABA 问题）
+        std::weak_ptr<Connection> weakConn = conn;
+        pool.addTask([this, weakConn]() {
             HttpResponse resp;
             resp.setStatus(200, "OK");
-            resp.setHeader("Content-Type", "text/html");// 设置响应头部信息
+            resp.setHeader("Content-Type", "text/html");
             resp.setBody(
                 "<html><body>"
                 "<h1>Hello, HTTP_Server!</h1>"
-                "</body></html>"
-            );
-            string response = resp.toString();// 把 HTTP 响应转换成字符串，包含状态行、头部和空行以及响应体
-            cout << "response: " << response << endl;
+                "</body></html>");
+            std::string response = resp.toString();
 
-            
-            this->addTask([this,client_fd,response]{// 把发送响应的任务提交给 Reactor 处理，发送响应给客户端
-                auto tid = std::this_thread::get_id();// 获取当前线程 ID
-
-                std::cout << "[SEND]  thread: " << tid 
-                << " response: " << response;
-                auto it = conns.find(client_fd);// 查找连接对象
-                if(it == conns.end()){
-                    log("ERROR", "client fd not found");
+            this->addTask([this, weakConn, response = std::move(response)]() {
+                auto target = weakConn.lock();
+                if (!target || target->closed) {
                     return;
                 }
-                auto conn = it->second;// 获取连接对象
-                conn->writebuffer += response;// 把响应数据放到连接对象的写缓冲区
-                //修改 epoll 监听，增加写事件
-                epoll_event ev{};
-                if (!conn->writebuffer.empty()) {
-                     ev.events = EPOLLIN | EPOLLOUT | EPOLLET;//有数据才监听可写事件，否则只监听可读事件
-                }
-                else {
-                    ev.events = EPOLLIN | EPOLLET;
-                }
-                ev.data.fd = client_fd;
-
-                epoll_ctl(epfd, EPOLL_CTL_MOD, client_fd, &ev);
-            });// 把发送响应的任务提交给线程池
-            std::cout << "[END]   thread: " << tid 
-            << " request: " << request << std::endl;
-
-        });// 线程池会处理这个任务，发送响应给客户端
-
-        conn->lastActive = chrono::steady_clock::now();// 更新上次活跃时间
+                target->writebuffer.append(response);
+                // Fast-Path：优先在主线程直接 send，只有写缓冲满时才挂 EPOLLOUT
+                flushWriteBuffer(target);
+            });
+        });
     }
 }
 
-void Reactor:: handlePendingTasks(){// 处理待执行的任务
-    queue <function<void()>> tasks;// 临时队列，减少锁的持有时间
+void Reactor::handlePendingTasks() {
+    std::queue<std::function<void()>> tasks;
     {
-        lock_guard<mutex> lock(taskMutex);
-        swap(tasks, pendingTasks);// 交换待执行的任务队列，减少锁的持有时间
+        std::lock_guard<std::mutex> lock(taskMutex);
+        std::swap(tasks, pendingTasks);
     }
-    while(!tasks.empty()){
-
-        tasks.front()();// 执行任务
-        tasks.pop();// 执行完一个任务就弹出
-    }
-}
-
-void Reactor:: closeConnection(int fd){// 关闭连接，清理资源
-    log("INFO", "close fd=" + std::to_string(fd));
-    cout << "close client: " << fd << endl;
-    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);// 关闭 fd
-    close(fd);
-    auto it = conns.find(fd);// 查找连接对象
-    if(it != conns.end()){// 删除连接对象
-        conns.erase(fd);
+    while (!tasks.empty()) {
+        tasks.front()();
+        tasks.pop();
     }
 }
 
-void Reactor:: checkTimeouts(){
-    auto now = chrono::steady_clock::now();
-    
-    for (auto it = conns.begin(); it != conns.end(); ) {
+void Reactor::closeConnection(int fd) {
+    auto it = conns.find(fd);
+    if (it == conns.end()) {
+        return;
+    }
+    auto conn = it->second;
+    if (conn->closed) {
+        return;
+    }
+    conn->closed = true;
+    logMsg(LogLevel::DEBUG, "close fd=" + std::to_string(fd) +
+                                " id=" + std::to_string(conn->id));
+    ::epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+    ::close(fd);
+    conns.erase(it);
+}
+
+void Reactor::checkTimeouts() {
+    auto now = std::chrono::steady_clock::now();
+    for (auto it = conns.begin(); it != conns.end();) {
         auto conn = it->second;
-        auto duration = chrono::duration_cast<chrono::seconds>(now - conn->lastActive).count();
-        if (duration > 10) { // 超过 10 秒没有活动了，认为超时了
-            log("INFO", "timeout fd=" + std::to_string(conn->fd));
+        auto duration = std::chrono::duration_cast<std::chrono::seconds>(now - conn->lastActive).count();
+        if (duration > kConnTimeoutSec) {
+            logMsg(LogLevel::DEBUG, "timeout fd=" + std::to_string(conn->fd) +
+                                        " id=" + std::to_string(conn->id));
             int fd = it->first;
-            ++it;// 先把迭代器移到下一个位置
-            closeConnection(fd);// 关闭超时的连接 
-        } 
-        else {
+            ++it;
+            closeConnection(fd);
+        } else {
             ++it;
         }
     }
-
 }

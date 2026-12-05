@@ -1,7 +1,19 @@
 #pragma once
 
-#include <string>   
+#include <string>
 
-void setNonBlocking(int fd);// 设置 fd 为非阻塞模式
-bool isWouldBlock();// 判断 errno 是否是 EAGAIN 或 EWOULDBLOCK，表示操作会阻塞
-void log(const std::string& level, const std::string& msg);// 简单的日志函数，输出日志级别和消息
+enum class LogLevel {
+    DEBUG = 0,
+    INFO = 1,
+    WARN = 2,
+    ERROR = 3
+};
+
+bool setNonBlocking(int fd);
+bool isWouldBlock();
+
+void setLogLevel(LogLevel level);
+LogLevel getLogLevel();
+void initLogLevelFromEnv();
+void logMsg(LogLevel level, const std::string& msg);
+void log(const std::string& level, const std::string& msg);

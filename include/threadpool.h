@@ -1,23 +1,29 @@
 #pragma once
-#include <vector>
-#include <thread>
-#include <queue>
-#include <mutex>
+
 #include <condition_variable>
+#include <cstddef>
 #include <functional>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <vector>
 
 class ThreadPool {
 public:
-    ThreadPool(size_t threadCount);// 构造函数，创建线程池
-    ~ThreadPool();// 析构函数，销毁线程池
+    explicit ThreadPool(size_t threadCount);
+    ~ThreadPool();
 
-    void addTask(std::function<void()> task);// 添加任务到线程池
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    void addTask(std::function<void()> task);
+    void shutdown();
+
 private:
-    std::vector<std::thread> workers;// 工作线程
-    std::queue<std::function<void()>> tasks;// 任务队列
+    std::vector<std::thread> workers;
+    std::queue<std::function<void()>> tasks;
 
-    std::mutex mtx;// 任务队列的互斥锁
-    std::condition_variable cv;// 条件变量，用于通知工作线程有新任务
-    bool stop;// 标志线程池是否停止
-
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stop;
 };
