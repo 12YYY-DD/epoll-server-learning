@@ -1,7 +1,5 @@
 #include "reactor.h"
 
-#include "http_request.h"
-#include "http_response.h"
 #include "utils.h"
 
 #include <arpa/inet.h>
@@ -13,6 +11,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 
@@ -27,7 +26,8 @@ std::string sysError(const std::string& what) {
 }  // namespace
 
 Reactor::Reactor(int port, size_t workerThreads)
-    : lastTimeoutCheck(std::chrono::steady_clock::now()),
+    : stats_(workerThreads),
+      lastTimeoutCheck(std::chrono::steady_clock::now()),
       pool(workerThreads) {
     sockfd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (sockfd < 0) {
@@ -108,6 +108,7 @@ Reactor::~Reactor() {
         ::close(kv.first);
     }
     conns.clear();
+    stats_.activeConnections.store(0, std::memory_order_relaxed);
 
     // 3. 释放内核资源 fd
     if (wakeupFd >= 0) {
@@ -125,6 +126,10 @@ Reactor::~Reactor() {
     logMsg(LogLevel::INFO, "Server stopped cleanly");
 }
 
+void Reactor::setHttpHandler(HttpHandler handler) {
+    httpHandler_ = std::move(handler);
+}
+
 void Reactor::stop() {
     // 仅使用无锁原子写和 async-signal-safe 的 write()，可在信号处理函数中安全调用
     running.store(false, std::memory_order_release);
@@ -138,7 +143,17 @@ void Reactor::wakeup() {
     uint64_t one = 1;
     ssize_t n = ::write(wakeupFd, &one, sizeof(one));
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-        // 避免在信号上下文做复杂操作，仅作静默忽略或由主循环兜底
+        // 避免在信号上下文做复杂操作
+    }
+}
+
+void Reactor::recordStatusMetric(int statusCode) {
+    if (statusCode >= 200 && statusCode < 300) {
+        stats_.responses2xx.fetch_add(1, std::memory_order_relaxed);
+    } else if (statusCode >= 400 && statusCode < 500) {
+        stats_.responses4xx.fetch_add(1, std::memory_order_relaxed);
+    } else if (statusCode >= 500) {
+        stats_.responses5xx.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -156,7 +171,6 @@ void Reactor::run() {
             break;
         }
 
-        // 先处理已就绪的跨线程任务
         handlePendingTasks();
 
         for (int i = 0; i < n; ++i) {
@@ -191,7 +205,6 @@ void Reactor::run() {
             }
         }
 
-        // 节流超时扫描：最多每秒执行一次，避免高并发下每次 epoll_wait 都全表遍历
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - lastTimeoutCheck).count() >= 1) {
             checkTimeouts();
@@ -235,6 +248,8 @@ void Reactor::handleAccept() {
         }
 
         conns[connfd] = std::move(conn);
+        stats_.activeConnections.fetch_add(1, std::memory_order_relaxed);
+        stats_.totalConnections.fetch_add(1, std::memory_order_relaxed);
         logMsg(LogLevel::DEBUG, "new client fd=" + std::to_string(connfd) +
                                     " id=" + std::to_string(connId));
     }
@@ -255,6 +270,48 @@ void Reactor::updateEpollWrite(const std::shared_ptr<Connection>& conn, bool ena
     conn->writing = enableWrite;
 }
 
+void Reactor::deliverResponse(const std::shared_ptr<Connection>& conn,
+                              uint64_t seq,
+                              std::string payload,
+                              bool keepAlive) {
+    if (!conn || conn->closed) {
+        return;
+    }
+
+    if (seq < conn->nextSendSeq) {
+        return;
+    }
+
+    if (seq == conn->nextSendSeq) {
+        conn->writebuffer.append(payload);
+        ++conn->nextSendSeq;
+        if (!keepAlive) {
+            conn->closeAfterWrite = true;
+            conn->reorderResponses.clear();
+        } else {
+            while (!conn->reorderResponses.empty()) {
+                auto it = conn->reorderResponses.find(conn->nextSendSeq);
+                if (it == conn->reorderResponses.end()) {
+                    break;
+                }
+                conn->writebuffer.append(it->second.payload);
+                bool nextKeepAlive = it->second.keepAlive;
+                conn->reorderResponses.erase(it);
+                ++conn->nextSendSeq;
+                if (!nextKeepAlive) {
+                    conn->closeAfterWrite = true;
+                    conn->reorderResponses.clear();
+                    break;
+                }
+            }
+        }
+        flushWriteBuffer(conn);
+    } else {
+        // 乱序到达的流水线响应先暂存，等前面序号到齐后按请求顺序统一发送
+        conn->reorderResponses[seq] = PendingResponse{std::move(payload), keepAlive};
+    }
+}
+
 void Reactor::flushWriteBuffer(const std::shared_ptr<Connection>& conn) {
     if (!conn || conn->closed) {
         return;
@@ -273,18 +330,23 @@ void Reactor::flushWriteBuffer(const std::shared_ptr<Connection>& conn) {
                 continue;
             }
             if (isWouldBlock()) {
-                break;  // 内核发送缓冲满，留给 EPOLLOUT 继续发
+                break;
             }
             closeConnection(conn->fd);
             return;
         }
     }
 
-    // 仅在必要时修改 epoll 监听状态：一次直写发完且原先未监听写事件时，零次 epoll_ctl
     if (!conn->writebuffer.empty()) {
         updateEpollWrite(conn, true);
-    } else if (conn->writing) {
-        updateEpollWrite(conn, false);
+    } else {
+        if (conn->closeAfterWrite) {
+            closeConnection(conn->fd);
+            return;
+        }
+        if (conn->writing) {
+            updateEpollWrite(conn, false);
+        }
     }
 }
 
@@ -298,7 +360,6 @@ void Reactor::handleWrite(int fd) {
 
 void Reactor::handleWakeup() {
     uint64_t val = 0;
-    // ET 模式下必须循环读到 EAGAIN 为止，确保彻底清除唤醒状态
     while (true) {
         ssize_t n = ::read(wakeupFd, &val, sizeof(val));
         if (n > 0) {
@@ -329,7 +390,9 @@ void Reactor::handleRead(int fd) {
     while (true) {
         ssize_t len = ::recv(fd, buf, sizeof(buf), 0);
         if (len > 0) {
-            conn->buffer.append(buf, static_cast<size_t>(len));
+            if (!conn->stopReading) {
+                conn->buffer.append(buf, static_cast<size_t>(len));
+            }
             conn->lastActive = std::chrono::steady_clock::now();
         } else if (len == 0) {
             logMsg(LogLevel::DEBUG, "client closed fd=" + std::to_string(fd));
@@ -347,35 +410,66 @@ void Reactor::handleRead(int fd) {
         }
     }
 
-    size_t pos = 0;
-    while ((pos = conn->buffer.find("\r\n\r\n")) != std::string::npos) {
-        std::string request = conn->buffer.substr(0, pos + 4);
-        conn->buffer.erase(0, pos + 4);
+    while (!conn->stopReading && !conn->closed) {
+        HttpParseResult res = conn->parser.parse(conn->buffer);
+        if (res == HttpParseResult::INCOMPLETE) {
+            break;
+        }
 
-        HttpRequest req = parseRequest(request);
+        if (res == HttpParseResult::ERROR) {
+            uint64_t seq = conn->nextRequestSeq++;
+            conn->stopReading = true;
+            conn->buffer.clear();
+
+            stats_.totalRequests.fetch_add(1, std::memory_order_relaxed);
+            HttpResponse errResp;
+            errResp.setKeepAlive(false);
+            errResp.setError(conn->parser.errorStatusCode(), conn->parser.errorMessage());
+            recordStatusMetric(errResp.statusCode());
+
+            logMsg(LogLevel::DEBUG, "parse error fd=" + std::to_string(fd) +
+                                        " code=" + std::to_string(errResp.statusCode()) +
+                                        " msg=" + conn->parser.errorMessage());
+            deliverResponse(conn, seq, errResp.toString(), false);
+            return;
+        }
+
+        // HttpParseResult::COMPLETE
+        HttpRequest req = conn->parser.takeRequest();
+        uint64_t seq = conn->nextRequestSeq++;
+        bool keepAlive = req.isKeepAlive();
+        stats_.totalRequests.fetch_add(1, std::memory_order_relaxed);
+
+        if (!keepAlive) {
+            // 客户端要求短连接：不再解析该连接后续数据，待本次响应发完后由主线程关闭
+            conn->stopReading = true;
+            conn->buffer.clear();
+        }
+
         logMsg(LogLevel::DEBUG, "req fd=" + std::to_string(fd) +
+                                    " seq=" + std::to_string(seq) +
                                     " " + req.method + " " + req.path + " " + req.version);
 
-        // 捕获 weak_ptr 而非裸 fd，彻底避免异步执行期间 fd 关闭并被新连接复用导致串包（ABA 问题）
         std::weak_ptr<Connection> weakConn = conn;
-        pool.addTask([this, weakConn]() {
+        pool.addTask([this, weakConn, seq, req = std::move(req), keepAlive]() {
             HttpResponse resp;
-            resp.setStatus(200, "OK");
-            resp.setHeader("Content-Type", "text/html");
-            resp.setBody(
-                "<html><body>"
-                "<h1>Hello, HTTP_Server!</h1>"
-                "</body></html>");
-            std::string response = resp.toString();
+            resp.setKeepAlive(keepAlive);
+            if (httpHandler_) {
+                httpHandler_(req, resp);
+            } else {
+                resp.setError(404, "No HTTP handler registered");
+            }
+            bool finalKeepAlive = keepAlive && resp.isKeepAlive();
+            resp.setKeepAlive(finalKeepAlive);
+            recordStatusMetric(resp.statusCode());
+            std::string payload = resp.toString();
 
-            this->addTask([this, weakConn, response = std::move(response)]() {
+            this->addTask([this, weakConn, seq, payload = std::move(payload), finalKeepAlive]() mutable {
                 auto target = weakConn.lock();
                 if (!target || target->closed) {
                     return;
                 }
-                target->writebuffer.append(response);
-                // Fast-Path：优先在主线程直接 send，只有写缓冲满时才挂 EPOLLOUT
-                flushWriteBuffer(target);
+                deliverResponse(target, seq, std::move(payload), finalKeepAlive);
             });
         });
     }
@@ -408,6 +502,7 @@ void Reactor::closeConnection(int fd) {
     ::epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
     ::close(fd);
     conns.erase(it);
+    stats_.activeConnections.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void Reactor::checkTimeouts() {

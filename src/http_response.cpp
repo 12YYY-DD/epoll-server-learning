@@ -1,35 +1,109 @@
 #include "http_response.h"
 
+#include <utility>
+
+std::string HttpResponse::reasonPhrase(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 204: return "No Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 304: return "Not Modified";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        case 414: return "URI Too Long";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
+        case 505: return "HTTP Version Not Supported";
+        default:  return "Unknown";
+    }
+}
+
 void HttpResponse::setStatus(int code, const std::string& message) {
-    statusCode = code;
-    statusMessage = message;
+    statusCode_ = code;
+    statusMessage_ = message.empty() ? reasonPhrase(code) : message;
 }
 
 void HttpResponse::setHeader(const std::string& key, const std::string& value) {
-    headers[key] = value;
+    headers_[key] = value;
 }
 
-void HttpResponse::setBody(const std::string& body_) {
-    body = body_;
+void HttpResponse::setBody(std::string body) {
+    body_ = std::move(body);
+}
+
+void HttpResponse::setKeepAlive(bool keepAlive) {
+    keepAlive_ = keepAlive;
+}
+
+void HttpResponse::setHeadOnly(bool headOnly) {
+    headOnly_ = headOnly;
+}
+
+void HttpResponse::setText(int code, std::string text) {
+    setStatus(code);
+    setHeader("Content-Type", "text/plain; charset=utf-8");
+    setBody(std::move(text));
+}
+
+void HttpResponse::setJson(int code, std::string json) {
+    setStatus(code);
+    setHeader("Content-Type", "application/json; charset=utf-8");
+    setBody(std::move(json));
+}
+
+void HttpResponse::setHtml(int code, std::string html) {
+    setStatus(code);
+    setHeader("Content-Type", "text/html; charset=utf-8");
+    setBody(std::move(html));
+}
+
+void HttpResponse::setError(int code, const std::string& detail) {
+    std::string phrase = reasonPhrase(code);
+    setStatus(code, phrase);
+    setHeader("Content-Type", "text/html; charset=utf-8");
+    std::string msg = detail.empty() ? phrase : detail;
+    setBody(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        "<title>" + std::to_string(code) + " " + phrase + "</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:600px;margin:80px auto;padding:0 20px;color:#222}"
+        "h1{color:#c0392b}hr{border:none;border-top:1px solid #ddd}</style></head>"
+        "<body><h1>" + std::to_string(code) + " " + phrase + "</h1>"
+        "<p>" + msg + "</p><hr><small>cpp-epoll-server</small></body></html>");
 }
 
 std::string HttpResponse::toString() const {
     std::string response;
-    response.reserve(128 + body.size());
-    response += "HTTP/1.1 " + std::to_string(statusCode) + " " + statusMessage + "\r\n";
+    response.reserve(192 + (headOnly_ ? 0 : body_.size()));
+    response += "HTTP/1.1 " + std::to_string(statusCode_) + " " + statusMessage_ + "\r\n";
 
     bool hasContentLength = false;
-    for (const auto& kv : headers) {
-        if (kv.first == "Content-Length") {
-            hasContentLength = true;
-        }
+    bool hasConnection = false;
+    bool hasServer = false;
+    for (const auto& kv : headers_) {
+        if (kv.first == "Content-Length") hasContentLength = true;
+        if (kv.first == "Connection") hasConnection = true;
+        if (kv.first == "Server") hasServer = true;
         response += kv.first + ": " + kv.second + "\r\n";
     }
+    if (!hasServer) {
+        response += "Server: cpp-epoll-server/0.2\r\n";
+    }
+    if (!hasConnection) {
+        response += keepAlive_ ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    }
     if (!hasContentLength) {
-        response += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        response += "Content-Length: " + std::to_string(body_.size()) + "\r\n";
     }
 
     response += "\r\n";
-    response += body;
+    if (!headOnly_) {
+        response += body_;
+    }
     return response;
 }

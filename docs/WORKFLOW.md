@@ -76,7 +76,7 @@ type "$HOME\.ssh\id_ed25519.pub" | ssh ubuntu@192.168.x.x "mkdir -p ~/.ssh && ch
 ### 演进里程碑
 - [x] **阶段 0**：打通 Linux 虚拟机免密 SSH 工作流，跑通 `./scripts/test.sh asan` 与 `./scripts/bench.sh`（已记录 V0 基线）
 - [x] **阶段 1（底层加固）**：`SIGPIPE` 忽略、`weak_ptr` 防 fd 复用、`handleWrite` 修复、优雅停机、消除头文件 `using namespace std`（详见 [stage1_hardening.md](stage1_hardening.md)）
-- [ ] **阶段 2（HTTP 产品成型）**：状态机完整解析（含 Body/Query）、Keep-Alive、路由分发、静态文件服务（含防目录穿越与 MIME）
+- [x] **阶段 2（HTTP 产品成型）**：状态机完整解析（含 Body/Query）、Keep-Alive、流水线保序、路由分发、静态文件服务与防目录穿越、实时监控首页（详见 [stage2_http_server.md](stage2_http_server.md)）
 - [ ] **阶段 3（性能与架构进阶）**：小根堆/时间轮定时器、双缓冲异步日志、零拷贝（`sendfile`/`mmap`）、主从 Reactor（One Loop Per Thread）
 - [ ] **阶段 4（产品化与复试呈现）**：配置文件/命令行参数、可视化状态页/静态演示页、压力与内存泄漏完整报告、高质量 `README.md`
 
@@ -88,5 +88,6 @@ type "$HOME\.ssh\id_ed25519.pub" | ssh ubuntu@192.168.x.x "mkdir -p ~/.ssh && ch
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **V0 基线** | 单 Reactor + 4 线程 + 同步 `cout` | 10,342.70 | 9.48 ms | 24.35 ms | 0 | Max 延迟 221.31 ms |
 | **V1 加固** | 忽略 `SIGPIPE`、`weak_ptr` 防 fd 复用、直接 `send` 优先、分级日志、优雅停机 | 14,984.77 | 6.77 ms | 19.99 ms | 0 | QPS +44.9%，Max 延迟从 221ms 降至 33ms |
-| **V2 HTTP** | 状态机 + Keep-Alive + 路由 + 静态文件 | _待测_ | _待测_ | _待测_ | _待测_ | |
+| **V2 HTTP (/api/health)** | 有限状态机(去 `istringstream`) + Router + 流水线保序 + 原子指标 | 16,740.56 | 5.97 ms | 15.17 ms | 0 | 相比 V1 再涨 +11.7%，Max 延迟 26.81ms |
+| **V2 静态文件 (GET /)** | 磁盘实时读取 4.8KB `www/index.html` (`realpath`+`ifstream`) | 12,080.82 | 8.38 ms | 22.51 ms | 0 | 吞吐 66.17 MB/s，作为阶段 3 零拷贝对照组 |
 | **V3 进阶** | 小根堆定时器 + 异步日志 + 主从 Reactor | _待测_ | _待测_ | _待测_ | _待测_ | |

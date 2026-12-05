@@ -7,4 +7,10 @@ Connection::Connection(int fd_, uint64_t id_)
       writebuffer(),
       writing(false),
       closed(false),
-      lastActive(std::chrono::steady_clock::now()) {}
+      stopReading(false),
+      closeAfterWrite(false),
+      lastActive(std::chrono::steady_clock::now()),
+      parser(),
+      nextRequestSeq(0),
+      nextSendSeq(0),
+      reorderResponses() {}

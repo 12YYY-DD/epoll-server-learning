@@ -47,7 +47,7 @@ echo "[test] 启动服务端 ($BIN) -> 日志: $SERVER_LOG"
 export ASAN_OPTIONS="detect_leaks=1:halt_on_error=0:abort_on_error=0"
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=0"
 
-"$BIN" >"$SERVER_LOG" 2>&1 &
+(cd "$ROOT_DIR" && exec "$BIN") >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 # 等待端口就绪

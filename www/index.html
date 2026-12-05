@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cpp-epoll-server 实时监控面板</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="title">
+        <h1>cpp-epoll-server 监控与接口测试面板</h1>
+        <p>Linux C++17 · epoll ET Reactor · HTTP/1.1 FSM · 静态资源托管 &amp; 路由系统</p>
+      </div>
+      <div id="statusBadge" class="badge">
+        <span class="dot"></span>
+        <span id="statusText">连接中...</span>
+      </div>
+    </header>
+
+    <section class="grid">
+      <div class="card">
+        <div class="label">运行时长</div>
+        <div id="uptime" class="value">--</div>
+        <div id="workers" class="sub">工作线程: --</div>
+      </div>
+      <div class="card">
+        <div class="label">当前活跃连接</div>
+        <div id="activeConns" class="value">--</div>
+        <div id="totalConns" class="sub">累计连接: --</div>
+      </div>
+      <div class="card">
+        <div class="label">累计处理请求</div>
+        <div id="totalReqs" class="value">--</div>
+        <div id="statusDist" class="sub">2xx: -- / 4xx: -- / 5xx: --</div>
+      </div>
+      <div class="card">
+        <div class="label">常驻内存 (VmRSS)</div>
+        <div id="rssMem" class="value">--</div>
+        <div class="sub">来源: /proc/self/status</div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>POST /api/echo 交互测试（Body + URL Query 解析）</h2>
+      <div class="row">
+        <input id="queryInput" type="text" value="user=lvcl&stage=2" placeholder="URL Query 参数，例如 a=1&b=hello" />
+        <button onclick="sendEcho()">发送 POST 请求</button>
+      </div>
+      <textarea id="bodyInput">{"message": "Hello from cpp-epoll-server!", "protocol": "HTTP/1.1"}</textarea>
+      <pre id="echoOutput">点击「发送 POST 请求」查看服务端解析后的回显结果...</pre>
+    </section>
+
+    <section class="section">
+      <h2>HTTP 协议规范与安全防御快捷验证</h2>
+      <div class="row">
+        <button class="secondary" onclick="probe('GET', '/api/health')">GET /api/health (200)</button>
+        <button class="secondary" onclick="probe('GET', '/not-exists-page')">GET 不存在路径 (404)</button>
+        <button class="secondary" onclick="probe('GET', '/api/echo')">GET /api/echo (405 + Allow)</button>
+        <button class="secondary" onclick="probe('GET', '/%2e%2e/CMakeLists.txt')">目录穿越攻击测试 (403)</button>
+      </div>
+      <pre id="probeOutput">点击上方任意按钮验证状态码、响应头与防目录穿越拦截...</pre>
+    </section>
+  </div>
+
+  <script>
+    function fmtUptime(sec) {
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      return `${h}h ${m}m ${s}s`;
+    }
+
+    async function refreshStats() {
+      const badge = document.getElementById('statusBadge');
+      const text = document.getElementById('statusText');
+      try {
+        const res = await fetch('/api/stats', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        badge.classList.remove('offline');
+        text.textContent = `ONLINE · v${data.version}`;
+        document.getElementById('uptime').textContent = fmtUptime(data.uptime_sec);
+        document.getElementById('workers').textContent = `工作线程: ${data.worker_threads}`;
+        document.getElementById('activeConns').textContent = data.active_connections;
+        document.getElementById('totalConns').textContent = `累计连接: ${data.total_connections}`;
+        document.getElementById('totalReqs').textContent = data.total_requests;
+        document.getElementById('statusDist').textContent =
+          `2xx: ${data.responses_2xx} / 4xx: ${data.responses_4xx} / 5xx: ${data.responses_5xx}`;
+        const mb = (data.rss_kb / 1024).toFixed(2);
+        document.getElementById('rssMem').textContent = `${mb} MB`;
+      } catch (e) {
+        badge.classList.add('offline');
+        text.textContent = 'OFFLINE';
+      }
+    }
+
+    async function sendEcho() {
+      const q = document.getElementById('queryInput').value.trim();
+      const body = document.getElementById('bodyInput').value;
+      const url = q ? `/api/echo?${q}` : '/api/echo';
+      const out = document.getElementById('echoOutput');
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body
+        });
+        const text = await res.text();
+        out.textContent = `HTTP ${res.status} ${res.statusText}\nContent-Type: ${res.headers.get('content-type')}\n\n${text}`;
+        refreshStats();
+      } catch (e) {
+        out.textContent = '请求失败: ' + e;
+      }
+    }
+
+    async function probe(method, path) {
+      const out = document.getElementById('probeOutput');
+      try {
+        const res = await fetch(path, { method });
+        const headers = [];
+        res.headers.forEach((v, k) => headers.push(`${k}: ${v}`));
+        const body = await res.text();
+        out.textContent = `${method} ${path}\n-> HTTP ${res.status} ${res.statusText}\n${headers.join('\n')}\n\n${body}`;
+        refreshStats();
+      } catch (e) {
+        out.textContent = '请求失败: ' + e;
+      }
+    }
+
+    refreshStats();
+    setInterval(refreshStats, 1500);
+  </script>
+</body>
+</html>

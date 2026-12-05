@@ -47,7 +47,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[bench] 启动 Release 版服务端 (stdout 重定向至 /dev/null 避免终端刷屏干扰)..."
-"$BIN" >/dev/null 2>"$SERVER_LOG" &
+(cd "$ROOT_DIR" && exec "$BIN") >/dev/null 2>"$SERVER_LOG" &
 SERVER_PID=$!
 
 READY=0
