@@ -1,0 +1,6 @@
+* text=auto
+
+# 确保传到 Linux 虚拟机运行的脚本和构建文件始终使用 LF 换行
+*.sh text eol=lf
+*.py text eol=lf
+CMakeLists.txt text eol=lf
