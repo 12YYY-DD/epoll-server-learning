@@ -60,14 +60,18 @@ LogLevel getLogLevel() {
     return static_cast<LogLevel>(g_logLevel.load(std::memory_order_relaxed));
 }
 
+void initLogging(const std::string& levelStr, const std::string& logFile) {
+    if (!levelStr.empty()) {
+        setLogLevel(stringToLevel(levelStr));
+    }
+    AsyncLogger::instance().start(logFile, /*mirrorStdout=*/true, /*flushIntervalMs=*/500);
+}
+
 void initLoggingFromEnv() {
     const char* levelEnv = std::getenv("LOG_LEVEL");
-    if (levelEnv != nullptr && levelEnv[0] != '\0') {
-        setLogLevel(stringToLevel(levelEnv));
-    }
     const char* fileEnv = std::getenv("LOG_FILE");
-    std::string logFile = (fileEnv != nullptr) ? std::string(fileEnv) : std::string();
-    AsyncLogger::instance().start(logFile, /*mirrorStdout=*/true, /*flushIntervalMs=*/500);
+    initLogging(levelEnv ? std::string(levelEnv) : std::string("INFO"),
+                fileEnv ? std::string(fileEnv) : std::string());
 }
 
 void shutdownLogging() {

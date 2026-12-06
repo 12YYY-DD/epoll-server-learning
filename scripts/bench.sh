@@ -15,6 +15,9 @@ LOG_DIR="$ROOT_DIR/logs"
 mkdir -p "$LOG_DIR"
 SERVER_LOG="$LOG_DIR/server_bench.log"
 
+# 尝试提高当前会话的文件描述符软上限，支撑 c=500/c=1000 高并发梯度压测
+ulimit -n 65535 2>/dev/null || ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
+
 BENCH_TOOL=""
 if command -v wrk >/dev/null 2>&1; then
     BENCH_TOOL="wrk"
@@ -67,7 +70,7 @@ fi
 
 URL="http://127.0.0.1:${PORT}${PATH_URI}"
 echo
-echo "备注: ${NOTE} | 工具: ${BENCH_TOOL} | CPU核数: $(nproc 2>/dev/null || echo unknown) | 时间: $(date '+%Y-%m-%d %H:%M:%S')"
+echo "备注: ${NOTE} | 工具: ${BENCH_TOOL} | CPU核数: $(nproc 2>/dev/null || echo unknown) | ulimit -n: $(ulimit -n) | 时间: $(date '+%Y-%m-%d %H:%M:%S')"
 echo "-----------------------------------------------------------------------"
 if [ "$BENCH_TOOL" = "wrk" ]; then
     echo "=== wrk -t${THREADS} -c${CONNECTIONS} -d${DURATION} --latency ${URL} ==="

@@ -1,3 +1,4 @@
+#include "config.h"
 #include "reactor.h"
 #include "router.h"
 #include "utils.h"
@@ -6,9 +7,9 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
-#include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
 
@@ -62,42 +63,45 @@ uint64_t readProcessRssKb() {
     return 0;
 }
 
-int readEnvInt(const char* name, int fallback) {
-    const char* val = std::getenv(name);
-    if (val == nullptr || val[0] == '\0') {
-        return fallback;
-    }
-    int parsed = std::atoi(val);
-    return parsed > 0 ? parsed : fallback;
-}
-
 }  // namespace
 
-int main() {
-    std::signal(SIGPIPE, SIG_IGN);
-    initLoggingFromEnv();
+int main(int argc, char* argv[]) {
+    ServerConfig cfg;
+    std::string cfgErr;
+    if (!loadServerConfig(argc, argv, cfg, cfgErr)) {
+        std::cerr << "[ERROR] " << cfgErr << "\n";
+        return 2;
+    }
+    if (cfg.showHelp) {
+        printUsage(argv[0]);
+        return 0;
+    }
+    if (cfg.showVersion) {
+        std::cout << "cpp-epoll-server " << kServerVersion << "\n";
+        return 0;
+    }
 
-    int port = readEnvInt("PORT", 8080);
-    int ioThreadsCfg = readEnvInt("IO_THREADS", readEnvInt("WORKERS", 0));
+    std::signal(SIGPIPE, SIG_IGN);
+    initLogging(cfg.logLevel, cfg.logFile);
 
     int exitCode = 0;
     try {
-        Reactor reactor(port, static_cast<size_t>(ioThreadsCfg));
+        Reactor reactor(cfg.port, cfg.ioThreads, cfg.connTimeoutSec, cfg.maxConnections, cfg.accessLog);
         Router router;
 
-        const char* staticEnv = std::getenv("STATIC_DIR");
-        if (staticEnv != nullptr && staticEnv[0] != '\0') {
-            router.setStaticDir(staticEnv);
-        } else if (!router.setStaticDir("./www")) {
-            router.setStaticDir("../../www");
+        if (!router.setStaticDir(cfg.staticDir)) {
+            if (cfg.staticDir == "./www") {
+                router.setStaticDir("../../www");
+            }
         }
 
         // 1. 健康检查接口
         router.get("/api/health", [](const HttpRequest& /*req*/, HttpResponse& resp) {
-            resp.setJson(200, R"({"status":"ok","server":"cpp-epoll-server","version":"0.3"})");
+            resp.setJson(200, std::string(R"({"status":"ok","server":"cpp-epoll-server","version":")") +
+                                  kServerVersion + R"("})");
         });
 
-        // 2. 实时状态监控接口（包含主从 Reactor IO 线程数、sendfile 零拷贝指标与真实 VmRSS）
+        // 2. 实时状态监控接口
         router.get("/api/stats", [&reactor](const HttpRequest& /*req*/, HttpResponse& resp) {
             const ServerStats& st = reactor.stats();
             auto now = std::chrono::steady_clock::now();
@@ -107,19 +111,22 @@ int main() {
             std::ostringstream oss;
             oss << "{"
                 << "\"server\":\"cpp-epoll-server\","
-                << "\"version\":\"0.3\","
+                << "\"version\":\"" << kServerVersion << "\","
                 << "\"architecture\":\"Main-Sub Reactor (One Loop Per Thread)\","
                 << "\"uptime_sec\":" << uptimeSec << ","
                 << "\"io_threads\":" << st.ioThreads << ","
                 << "\"worker_threads\":" << st.ioThreads << ","
+                << "\"max_connections\":" << st.maxConnections << ","
                 << "\"active_connections\":" << st.activeConnections.load(std::memory_order_relaxed) << ","
                 << "\"total_connections\":" << st.totalConnections.load(std::memory_order_relaxed) << ","
+                << "\"rejected_connections\":" << st.rejectedConnections.load(std::memory_order_relaxed) << ","
                 << "\"total_requests\":" << st.totalRequests.load(std::memory_order_relaxed) << ","
                 << "\"responses_2xx\":" << st.responses2xx.load(std::memory_order_relaxed) << ","
                 << "\"responses_4xx\":" << st.responses4xx.load(std::memory_order_relaxed) << ","
                 << "\"responses_5xx\":" << st.responses5xx.load(std::memory_order_relaxed) << ","
                 << "\"sendfile_count\":" << st.sendfileCount.load(std::memory_order_relaxed) << ","
                 << "\"sendfile_bytes\":" << st.sendfileBytes.load(std::memory_order_relaxed) << ","
+                << "\"access_log\":" << (st.accessLogEnabled ? "true" : "false") << ","
                 << "\"rss_kb\":" << rssKb
                 << "}";
             resp.setJson(200, oss.str());
@@ -166,7 +173,6 @@ int main() {
         exitCode = 1;
     }
 
-    // 优雅关闭异步日志后台线程，确保最后一条日志（含 Server stopped cleanly）完整落盘
     shutdownLogging();
     return exitCode;
 }

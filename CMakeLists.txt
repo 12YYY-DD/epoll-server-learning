@@ -19,6 +19,7 @@ find_package(Threads REQUIRED)
 
 add_executable(server
     src/main.cpp
+    src/config.cpp
     src/reactor.cpp
     src/sub_reactor.cpp
     src/connection.cpp

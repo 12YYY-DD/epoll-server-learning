@@ -78,7 +78,7 @@ type "$HOME\.ssh\id_ed25519.pub" | ssh ubuntu@192.168.x.x "mkdir -p ~/.ssh && ch
 - [x] **阶段 1（底层加固）**：`SIGPIPE` 忽略、`weak_ptr` 防 fd 复用、`handleWrite` 修复、优雅停机、消除头文件 `using namespace std`（详见 [stage1_hardening.md](stage1_hardening.md)）
 - [x] **阶段 2（HTTP 产品成型）**：状态机完整解析（含 Body/Query）、Keep-Alive、流水线保序、路由分发、静态文件服务与防目录穿越、实时监控首页（详见 [stage2_http_server.md](stage2_http_server.md)）
 - [x] **阶段 3（性能与架构进阶）**：索引小根堆定时器、双缓冲异步日志、`sendfile` 零拷贝、主从 Reactor（One Loop Per Thread）（详见 [stage3_high_performance.md](stage3_high_performance.md)）
-- [ ] **阶段 4（产品化与复试呈现）**：配置文件/命令行参数、可视化状态页/静态演示页、压力与内存泄漏完整报告、高质量 `README.md`
+- [x] **阶段 4（产品化与复试呈现）**：统一配置系统（CLI/ENV/Conf）、精准 503 限流与 `EMFILE` Idle FD 防护、类 Nginx 异步 Access Log、多阶段 `Dockerfile`、`systemd`、Valgrind 0 泄漏终检、多梯度压测、`README.md` 与复试手册（详见 [stage4_production.md](stage4_production.md) & [interview_guide.md](interview_guide.md)）
 
 ### 压测性能演进记录（用于复试展示）
 
@@ -92,3 +92,6 @@ type "$HOME\.ssh\id_ed25519.pub" | ssh ubuntu@192.168.x.x "mkdir -p ~/.ssh && ch
 | **V2 静态文件 (GET /)** | 磁盘实时读取 4.8KB `www/index.html` (`realpath`+`ifstream`) | 12,080.82 | 8.38 ms | 22.51 ms | 0 | 吞吐 66.17 MB/s，作为阶段 3 零拷贝对照组 |
 | **V3 进阶 (/api/health)** | 主从 Reactor(4 IO线程) + 索引小根堆 + 双缓冲异步日志 | **122,040.30** | **1.79 ms** | **11.82 ms** | 0 | **11.80× 于 V0**，P50 仅 **407 μs**，10s 处理 123 万请求 |
 | **V3 零拷贝 (GET /)** | 主从 Reactor + `sendfile` 零拷贝 + `TCP_NODELAY` | **46,172.91** | **2.22 ms** | **6.26 ms** | 0 | **吞吐 263.59 MB/s**（3.98× 于 V2），10s 传 2.58 GB |
+| **V4 梯度 (c=100)** | 产品完整版（Config + 503限流 + EMFILE防护） | **113,186.84** | **1.77 ms** | **10.95 ms** | 0 | `ulimit -n 65535`，P50 `0.47 ms` |
+| **V4 梯度 (c=500)** | 同上，500 并发长连接 | **107,030.33** | **4.98 ms** | **18.80 ms** | 0 | 10s 处理 107.8 万请求 |
+| **V4 梯度 (c=1000)** | 同上，1000 并发长连接 | **104,896.69** | **9.13 ms** | **22.83 ms** | 0 | 并发翻 10 倍 QPS 仅降 7.3%，0 错误；Valgrind `0 bytes in 0 blocks` |

@@ -76,7 +76,7 @@ fi
 
 echo "[test] 服务端已就绪 (PID=$SERVER_PID)，开始执行自动化测试..."
 set +e
-python3 "$ROOT_DIR/tests/test_server.py" --host 127.0.0.1 --port "$PORT" "${EXTRA_TEST_ARGS[@]}"
+python3 "$ROOT_DIR/tests/test_server.py" --host 127.0.0.1 --port "$PORT" --binary "$BIN" "${EXTRA_TEST_ARGS[@]}"
 TEST_EXIT=$?
 set -e
 

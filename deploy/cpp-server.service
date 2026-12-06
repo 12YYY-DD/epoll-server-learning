@@ -1,0 +1,18 @@
+[Unit]
+Description=cpp-epoll-server High-Performance C++17 HTTP/1.1 Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cpp-epoll-server
+ExecStart=/opt/cpp-epoll-server/server --config /opt/cpp-epoll-server/config/server.conf
+Restart=on-failure
+RestartSec=2s
+# 发送 SIGTERM 触发 Reactor + AsyncLogger 优雅停机
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+# 提高文件描述符上限以承载高并发长连接
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

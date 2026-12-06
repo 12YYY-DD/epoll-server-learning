@@ -8,9 +8,9 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <thread>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "connection.h"
@@ -21,8 +21,11 @@
 struct ServerStats {
     std::chrono::steady_clock::time_point startTime;
     size_t ioThreads = 0;
+    size_t maxConnections = 10000;
+    bool accessLogEnabled = false;
     std::atomic<uint64_t> activeConnections{0};
     std::atomic<uint64_t> totalConnections{0};
+    std::atomic<uint64_t> rejectedConnections{0};
     std::atomic<uint64_t> totalRequests{0};
     std::atomic<uint64_t> responses2xx{0};
     std::atomic<uint64_t> responses4xx{0};
@@ -30,9 +33,11 @@ struct ServerStats {
     std::atomic<uint64_t> sendfileCount{0};
     std::atomic<uint64_t> sendfileBytes{0};
 
-    explicit ServerStats(size_t ioCount)
+    ServerStats(size_t ioCount, size_t maxConns, bool accessLog)
         : startTime(std::chrono::steady_clock::now()),
-          ioThreads(ioCount) {}
+          ioThreads(ioCount),
+          maxConnections(maxConns),
+          accessLogEnabled(accessLog) {}
 };
 
 // 从 Reactor（One Loop Per Thread）：
@@ -42,7 +47,11 @@ class SubReactor {
 public:
     using HttpHandler = std::function<void(const HttpRequest&, HttpResponse&)>;
 
-    SubReactor(int index, ServerStats& stats, const HttpHandler& handler, int connTimeoutSec = 10);
+    SubReactor(int index,
+               ServerStats& stats,
+               const HttpHandler& handler,
+               int connTimeoutSec = 10,
+               bool accessLog = false);
     ~SubReactor();
 
     SubReactor(const SubReactor&) = delete;
@@ -51,17 +60,24 @@ public:
     void start();
     void stop();
 
-    // 由 Main Reactor 跨线程分发新接收的客户端连接 fd
-    void addConnection(int connfd, uint64_t connId);
+    // 由 Main Reactor 跨线程分发新接收的客户端连接（activeConnections 已由 Main Reactor 预占 +1）
+    void addConnection(int connfd, uint64_t connId, std::string peerIp);
 
-    // 预留的跨线程任务投递接口（供慢业务计算线程池回调回原 IO 线程）
+    // 预留的跨线程任务投递接口
     void queueInLoop(std::function<void()> task);
 
 private:
+    struct PendingConn {
+        int fd = -1;
+        uint64_t id = 0;
+        std::string peerIp;
+    };
+
     int index_ = 0;
     int epfd_ = -1;
     int wakeupFd_ = -1;
     int connTimeoutSec_ = 10;
+    bool accessLog_ = false;
     ServerStats& stats_;
     const HttpHandler& httpHandler_;
 
@@ -72,16 +88,16 @@ private:
     std::unordered_map<int, std::shared_ptr<Connection>> conns_;
     TimerHeap timerHeap_;
 
-    // 跨线程交接区（仅在新连接到达或 queueInLoop 时加极短锁）
+    // 跨线程交接区
     std::mutex pendingMutex_;
-    std::vector<std::pair<int, uint64_t>> pendingFds_;
+    std::vector<PendingConn> pendingFds_;
     std::queue<std::function<void()>> pendingTasks_;
 
     void wakeup();
     void loop();
     void handleWakeup();
     void drainPending();
-    void registerConnection(int connfd, uint64_t connId);
+    void registerConnection(PendingConn pc);
     void handleRead(int fd);
     void handleWrite(int fd);
     void enqueueResponse(const std::shared_ptr<Connection>& conn,

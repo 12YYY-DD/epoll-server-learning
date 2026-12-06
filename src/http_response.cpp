@@ -108,7 +108,7 @@ std::string HttpResponse::toHeaderString() const {
         response += kv.first + ": " + kv.second + "\r\n";
     }
     if (!hasServer) {
-        response += "Server: cpp-epoll-server/0.3\r\n";
+        response += "Server: cpp-epoll-server/1.0\r\n";
     }
     if (!hasConnection) {
         response += keepAlive_ ? "Connection: keep-alive\r\n" : "Connection: close\r\n";

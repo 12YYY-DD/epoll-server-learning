@@ -11,6 +11,7 @@
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 
@@ -26,9 +27,11 @@ std::string sysError(const std::string& what) {
 SubReactor::SubReactor(int index,
                        ServerStats& stats,
                        const HttpHandler& handler,
-                       int connTimeoutSec)
+                       int connTimeoutSec,
+                       bool accessLog)
     : index_(index),
       connTimeoutSec_(connTimeoutSec),
+      accessLog_(accessLog),
       stats_(stats),
       httpHandler_(handler) {
     epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
@@ -83,18 +86,18 @@ void SubReactor::stop() {
         thread_.join();
     }
 
-    // 清理尚未接手的 pendingFds_，防止停机窗口泄漏 fd
+    // 清理尚未接手的 pendingFds_，并回滚由 Main Reactor 预占的 activeConnections
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         for (const auto& item : pendingFds_) {
-            ::close(item.first);
+            ::close(item.fd);
+            stats_.activeConnections.fetch_sub(1, std::memory_order_relaxed);
         }
         pendingFds_.clear();
         std::queue<std::function<void()>> empty;
         std::swap(pendingTasks_, empty);
     }
 
-    // 清理本 SubReactor 残留连接
     for (auto& kv : conns_) {
         kv.second->closed = true;
         kv.second->writeQueue.clear();
@@ -116,18 +119,20 @@ void SubReactor::wakeup() {
     }
 }
 
-void SubReactor::addConnection(int connfd, uint64_t connId) {
+void SubReactor::addConnection(int connfd, uint64_t connId, std::string peerIp) {
     if (!running_.load(std::memory_order_acquire)) {
         ::close(connfd);
+        stats_.activeConnections.fetch_sub(1, std::memory_order_relaxed);
         return;
     }
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         if (!running_.load(std::memory_order_relaxed)) {
             ::close(connfd);
+            stats_.activeConnections.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
-        pendingFds_.emplace_back(connfd, connId);
+        pendingFds_.push_back(PendingConn{connfd, connId, std::move(peerIp)});
     }
     wakeup();
 }
@@ -158,7 +163,6 @@ void SubReactor::loop() {
     epoll_event events[kMaxEvents];
 
     while (running_.load(std::memory_order_acquire)) {
-        // 用索引小根堆堆顶 O(1) 精准计算 epoll_wait 超时，既不空转也不漏超时
         int waitMs = timerHeap_.nextTimeoutMs(TimerHeap::Clock::now(), kMaxEpollWaitMs);
         int n = ::epoll_wait(epfd_, events, kMaxEvents, waitMs);
         if (n < 0) {
@@ -220,7 +224,7 @@ void SubReactor::handleWakeup() {
 }
 
 void SubReactor::drainPending() {
-    std::vector<std::pair<int, uint64_t>> newFds;
+    std::vector<PendingConn> newFds;
     std::queue<std::function<void()>> tasks;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -232,8 +236,8 @@ void SubReactor::drainPending() {
         }
     }
 
-    for (const auto& item : newFds) {
-        registerConnection(item.first, item.second);
+    for (auto& item : newFds) {
+        registerConnection(std::move(item));
     }
 
     while (!tasks.empty()) {
@@ -242,22 +246,20 @@ void SubReactor::drainPending() {
     }
 }
 
-void SubReactor::registerConnection(int connfd, uint64_t connId) {
-    auto conn = std::make_shared<Connection>(connfd, connId);
+void SubReactor::registerConnection(PendingConn pc) {
+    auto conn = std::make_shared<Connection>(pc.fd, pc.id, std::move(pc.peerIp));
     epoll_event ev{};
     ev.events = EPOLLIN | EPOLLET;
-    ev.data.fd = connfd;
-    if (::epoll_ctl(epfd_, EPOLL_CTL_ADD, connfd, &ev) < 0) {
+    ev.data.fd = pc.fd;
+    if (::epoll_ctl(epfd_, EPOLL_CTL_ADD, pc.fd, &ev) < 0) {
         logMsg(LogLevel::ERROR, sysError("SubReactor epoll_ctl(ADD client)"));
-        ::close(connfd);
+        ::close(pc.fd);
+        stats_.activeConnections.fetch_sub(1, std::memory_order_relaxed);
         return;
     }
 
-    conns_[connfd] = conn;
-    stats_.activeConnections.fetch_add(1, std::memory_order_relaxed);
-    stats_.totalConnections.fetch_add(1, std::memory_order_relaxed);
+    conns_[pc.fd] = conn;
 
-    // 注册 O(log N) 小根堆超时节点，捕获 weak_ptr 防悬空访问
     auto expireAt = TimerHeap::Clock::now() + std::chrono::seconds(connTimeoutSec_);
     std::weak_ptr<Connection> weakConn = conn;
     timerHeap_.addOrUpdate(conn->id, expireAt, [this, weakConn]() {
@@ -296,7 +298,6 @@ void SubReactor::enqueueResponse(const std::shared_ptr<Connection>& conn,
                                  bool keepAlive) {
     WriteChunk chunk;
     if (resp.hasFile()) {
-        // 零拷贝路径：内存只存百字节 HTTP 响应头，文件内容留给内核 sendfile() 直接传输
         chunk.data = resp.toHeaderString();
         chunk.file = resp.fileHandle();
         chunk.fileOffset = 0;
@@ -316,7 +317,6 @@ void SubReactor::flushWriteQueue(const std::shared_ptr<Connection>& conn) {
     while (!conn->writeQueue.empty()) {
         WriteChunk& chunk = conn->writeQueue.front();
 
-        // 1. 先发完本响应的内存部分（动态响应全文，或 sendfile 的 HTTP Header）
         while (chunk.memOffset < chunk.data.size()) {
             const char* ptr = chunk.data.data() + chunk.memOffset;
             size_t remain = chunk.data.size() - chunk.memOffset;
@@ -340,7 +340,6 @@ void SubReactor::flushWriteQueue(const std::shared_ptr<Connection>& conn) {
             }
         }
 
-        // 2. 再用内核 sendfile() 零拷贝发送静态文件内容（全程不经用户态缓冲区）
         if (chunk.file != nullptr && chunk.fileRemaining > 0) {
             bool counted = (chunk.fileOffset > 0);
             while (chunk.fileRemaining > 0) {
@@ -354,7 +353,6 @@ void SubReactor::flushWriteQueue(const std::shared_ptr<Connection>& conn) {
                     chunk.fileRemaining -= static_cast<size_t>(n);
                     refreshTimer(conn);
                 } else if (n == 0) {
-                    // 文件被外部截断导致提前 EOF，安全断开防止客户端按 Content-Length 永久挂死
                     closeConnection(conn->fd);
                     return;
                 } else {
@@ -371,7 +369,6 @@ void SubReactor::flushWriteQueue(const std::shared_ptr<Connection>& conn) {
             }
         }
 
-        // 3. 当前 WriteChunk 已全部发出：弹出并释放 FileHandle（自动 ::close 文件 fd）
         bool shouldClose = chunk.closeAfter;
         conn->writeQueue.pop_front();
         if (shouldClose) {
@@ -439,13 +436,19 @@ void SubReactor::handleRead(int fd) {
             errResp.setKeepAlive(false);
             errResp.setError(conn->parser.errorStatusCode(), conn->parser.errorMessage());
             recordStatusMetric(errResp.statusCode());
+            if (accessLog_) {
+                logMsg(LogLevel::INFO, "ACCESS " + conn->peerIp + " \"INVALID\" " +
+                                           std::to_string(errResp.statusCode()) + " " +
+                                           std::to_string(errResp.contentLength()) + "B 0us");
+            }
             enqueueResponse(conn, errResp, false);
             produced = true;
             break;
         }
 
-        // HttpParseResult::COMPLETE：直接在当前 SubReactor 线程零锁闭环执行路由分发
-        // 同一连接的粘包流水线请求天然严格按到达顺序入队，无需额外重排缓冲
+        auto reqStart = accessLog_ ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
+
         HttpRequest req = conn->parser.takeRequest();
         bool keepAlive = req.isKeepAlive();
         stats_.totalRequests.fetch_add(1, std::memory_order_relaxed);
@@ -466,12 +469,22 @@ void SubReactor::handleRead(int fd) {
         resp.setKeepAlive(finalKeepAlive);
         recordStatusMetric(resp.statusCode());
 
+        if (accessLog_) {
+            auto costUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - reqStart)
+                              .count();
+            logMsg(LogLevel::INFO, "ACCESS " + conn->peerIp + " \"" + req.method + " " +
+                                       req.rawTarget + " " + req.version + "\" " +
+                                       std::to_string(resp.statusCode()) + " " +
+                                       std::to_string(resp.contentLength()) + "B " +
+                                       std::to_string(costUs) + "us");
+        }
+
         enqueueResponse(conn, resp, finalKeepAlive);
         produced = true;
     }
 
     if (produced && !conn->closed) {
-        // Fast-Path 乐观直写：一次把所有已入队响应尽可能直接发出
         flushWriteQueue(conn);
     }
 }
@@ -486,7 +499,7 @@ void SubReactor::closeConnection(int fd) {
         return;
     }
     conn->closed = true;
-    conn->writeQueue.clear();  // 立即释放所有挂起的 FileHandle
+    conn->writeQueue.clear();
     timerHeap_.remove(conn->id);
     ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
     ::close(fd);

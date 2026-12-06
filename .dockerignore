@@ -1,0 +1,12 @@
+.git
+build/
+logs/
+docs/
+tests/
+scripts/
+.vscode/
+compile_commands.json
+*.log
+*.o
+*.out
+*.exe

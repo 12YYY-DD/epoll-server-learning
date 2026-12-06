@@ -29,6 +29,7 @@ class Connection {
 public:
     int fd;
     uint64_t id;
+    std::string peerIp;                  // 客户端 IP（供 Access Log 记录）
     std::string buffer;                  // 读缓冲区
     std::deque<WriteChunk> writeQueue;   // 混合内存 + sendfile 零拷贝待发送队列
     bool writing;                        // 当前是否已在 epoll 注册 EPOLLOUT
@@ -39,5 +40,5 @@ public:
     // 连接专属 HTTP 状态机解析器（支持半包断点续解析）
     HttpRequestParser parser;
 
-    Connection(int fd_, uint64_t id_);
+    Connection(int fd_, uint64_t id_, std::string peerIp_ = "");
 };

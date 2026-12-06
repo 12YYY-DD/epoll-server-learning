@@ -83,8 +83,9 @@
         text.textContent = `ONLINE · v${data.version}`;
         document.getElementById('uptime').textContent = fmtUptime(data.uptime_sec);
         document.getElementById('workers').textContent = `SubReactor IO 线程: ${data.io_threads}`;
-        document.getElementById('activeConns').textContent = data.active_connections;
-        document.getElementById('totalConns').textContent = `累计连接: ${data.total_connections}`;
+        document.getElementById('activeConns').textContent = `${data.active_connections} / ${data.max_connections}`;
+        document.getElementById('totalConns').textContent =
+          `累计连接: ${data.total_connections} (限流拒绝: ${data.rejected_connections || 0})`;
         document.getElementById('totalReqs').textContent = data.total_requests;
         document.getElementById('statusDist').textContent =
           `2xx: ${data.responses_2xx} / 4xx: ${data.responses_4xx} / 5xx: ${data.responses_5xx}`;

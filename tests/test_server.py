@@ -25,8 +25,10 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -451,10 +453,161 @@ def test_idle_timeout(host: str, port: int) -> None:
             assert elapsed >= 9.0, f"连接过早重置 ({elapsed:.2f}s)"
 
 
+def wait_port_ready(host: str, port: int, proc: subprocess.Popen, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"子进程提前退出 (code={proc.returncode})")
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise TimeoutError(f"等待 {host}:{port} 就绪超时")
+
+
+def test_cli_and_config_flags(binary: str) -> None:
+    """验证 --help / --version 以及非法端口/未知参数退出码。"""
+    res_help = subprocess.run([binary, "--help"], capture_output=True, text=True, check=False)
+    assert res_help.returncode == 0, f"--help 退出码异常: {res_help.returncode}"
+    assert "--max-conns" in res_help.stdout and "--access-log" in res_help.stdout
+
+    res_ver = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)
+    assert res_ver.returncode == 0
+    assert "cpp-epoll-server 1.0.0" in res_ver.stdout
+
+    res_bad_port = subprocess.run([binary, "--port", "99999"], capture_output=True, text=True, check=False)
+    assert res_bad_port.returncode == 2, f"非法端口期望退出码 2，实际 {res_bad_port.returncode}"
+
+    res_unknown = subprocess.run([binary, "--no-such-option"], capture_output=True, text=True, check=False)
+    assert res_unknown.returncode == 2
+
+
+def test_max_connections_limit(binary: str) -> None:
+    """启动 --max-conns 5 实例，验证第 6 条连接精准触发 503 拒流并在释放连接后立即恢复。"""
+    root_dir = Path(__file__).resolve().parent.parent
+    test_port = 18081
+    proc = subprocess.Popen(
+        [
+            binary,
+            "--config",
+            str(root_dir / "config" / "server.conf"),
+            "--port",
+            str(test_port),
+            "--threads",
+            "2",
+            "--max-conns",
+            "5",
+        ],
+        cwd=str(root_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    held_sockets = []
+    try:
+        wait_port_ready("127.0.0.1", test_port, proc)
+        time.sleep(0.05)  # 等待 wait_port_ready 的探测连接关闭回收
+
+        # 1. 占满 5 条并发活跃连接
+        for _ in range(5):
+            s = open_conn("127.0.0.1", test_port)
+            held_sockets.append(s)
+
+        # 验证已接纳的连接正常工作
+        held_sockets[0].sendall(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        st_ok, _, _ = BufferedSocket(held_sockets[0]).recv_exact_response()
+        assert st_ok == 200
+
+        # 2. 第 6 条连接超限 -> 服务端在 accept 阶段立刻回复 503 Service Unavailable 并关闭
+        with open_conn("127.0.0.1", test_port) as extra:
+            st_503, headers_503, body_503 = BufferedSocket(extra).recv_exact_response()
+            assert st_503 == 503, f"超限连接期望 503，实际 {st_503}"
+            assert headers_503.get("connection", "").lower() == "close"
+            assert b"503" in body_503
+
+        # 3. 释放 2 条连接，验证限流自动恢复且 stats 记录了 rejected_connections >= 1
+        for _ in range(2):
+            held_sockets.pop().close()
+        time.sleep(0.1)
+
+        with open_conn("127.0.0.1", test_port) as recovered:
+            recovered.sendall(b"GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_rec, _, stats_body = BufferedSocket(recovered).recv_exact_response()
+            assert st_rec == 200, f"释放连接后期望 200，实际 {st_rec}"
+            stats = json.loads(stats_body.decode("utf-8"))
+            assert stats["max_connections"] == 5
+            assert stats["rejected_connections"] >= 1, f"rejected_connections 未递增: {stats}"
+    finally:
+        for s in held_sockets:
+            try:
+                s.close()
+            except OSError:
+                pass
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=5.0)
+        assert proc.returncode == 0, f"限流测试子进程未优雅退出 (code={proc.returncode}):\n{out}"
+        assert "ERROR: AddressSanitizer" not in out and "ERROR: LeakSanitizer" not in out, out
+
+
+def test_access_log_output(binary: str) -> None:
+    """启动 --access-log 实例，验证类 Nginx 异步访问日志格式与优雅落盘。"""
+    root_dir = Path(__file__).resolve().parent.parent
+    test_port = 18082
+    log_path = root_dir / "logs" / "_test_access.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.unlink(missing_ok=True)
+
+    proc = subprocess.Popen(
+        [
+            binary,
+            "--port",
+            str(test_port),
+            "--threads",
+            "2",
+            "--access-log",
+            "--log-file",
+            str(log_path),
+        ],
+        cwd=str(root_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        wait_port_ready("127.0.0.1", test_port, proc)
+        with open_conn("127.0.0.1", test_port) as s:
+            bs = BufferedSocket(s)
+            s.sendall(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            assert bs.recv_exact_response()[0] == 200
+            s.sendall(b"GET /missing-access-log-test HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            assert bs.recv_exact_response()[0] == 404
+
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=5.0)
+        assert proc.returncode == 0, f"AccessLog 子进程退出异常: {proc.returncode}\n{out}"
+        assert "ERROR: AddressSanitizer" not in out and "ERROR: LeakSanitizer" not in out, out
+
+        content = log_path.read_text(encoding="utf-8")
+        assert 'ACCESS 127.0.0.1 "GET /api/health HTTP/1.1" 200' in content, content
+        assert 'ACCESS 127.0.0.1 "GET /missing-access-log-test HTTP/1.1" 404' in content, content
+        assert "Server stopped cleanly" in content, content
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log_path.unlink(missing_ok=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="epoll HTTP/1.1 服务器全场景自动化测试")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--binary",
+        default="",
+        help="可选：服务端可执行文件路径，用于额外运行 CLI/配置/503限流/AccessLog 进程级测试",
+    )
     parser.add_argument(
         "--with-timeout",
         action="store_true",
@@ -463,25 +616,31 @@ def main() -> int:
     args = parser.parse_args()
 
     tests = [
-        ("静态首页 GET / 与 CSS MIME", test_static_files_and_mime),
-        ("动态 JSON API (/api/health & /api/stats)", test_health_and_stats_api),
-        ("HEAD 方法与长连接复用", test_head_method),
-        ("POST /api/echo Body + URL Query 解析", test_post_echo_body_and_query),
-        ("TCP 半包拆包（含 POST Body 切碎）", test_partial_packet_with_body),
-        ("TCP 粘包 / HTTP 流水线严格保序", test_pipelined_ordering),
-        ("Keep-Alive 与 Connection: close / HTTP/1.0", test_keep_alive_and_close_semantics),
-        ("大小写不敏感 Header 兼容", test_case_insensitive_headers),
-        ("404 Not Found 与 405 Method Not Allowed", test_404_and_405),
-        ("协议安全错误码 (400 / 413 / 505)", test_protocol_errors),
-        ("目录穿越攻击拦截 (403 Forbidden)", test_directory_traversal_protection),
-        ("多客户端高并发 (40连接×3混合请求)", test_concurrent_clients),
-        ("异常 RST 断连 / 防 SIGPIPE", test_abrupt_disconnect_sigpipe),
-        ("高并发 fd 复用风暴 / 防串包校验", test_fd_reuse_storm),
-        ("2MB 大文件 sendfile 零拷贝 + SHA256 校验", test_sendfile_large_binary),
-        ("sendfile 静态文件 + 动态 JSON 混合流水线", test_mixed_sendfile_and_json_pipeline),
+        ("静态首页 GET / 与 CSS MIME", lambda: test_static_files_and_mime(args.host, args.port)),
+        ("动态 JSON API (/api/health & /api/stats)", lambda: test_health_and_stats_api(args.host, args.port)),
+        ("HEAD 方法与长连接复用", lambda: test_head_method(args.host, args.port)),
+        ("POST /api/echo Body + URL Query 解析", lambda: test_post_echo_body_and_query(args.host, args.port)),
+        ("TCP 半包拆包（含 POST Body 切碎）", lambda: test_partial_packet_with_body(args.host, args.port)),
+        ("TCP 粘包 / HTTP 流水线严格保序", lambda: test_pipelined_ordering(args.host, args.port)),
+        ("Keep-Alive 与 Connection: close / HTTP/1.0", lambda: test_keep_alive_and_close_semantics(args.host, args.port)),
+        ("大小写不敏感 Header 兼容", lambda: test_case_insensitive_headers(args.host, args.port)),
+        ("404 Not Found 与 405 Method Not Allowed", lambda: test_404_and_405(args.host, args.port)),
+        ("协议安全错误码 (400 / 413 / 505)", lambda: test_protocol_errors(args.host, args.port)),
+        ("目录穿越攻击拦截 (403 Forbidden)", lambda: test_directory_traversal_protection(args.host, args.port)),
+        ("多客户端高并发 (40连接×3混合请求)", lambda: test_concurrent_clients(args.host, args.port)),
+        ("异常 RST 断连 / 防 SIGPIPE", lambda: test_abrupt_disconnect_sigpipe(args.host, args.port)),
+        ("高并发 fd 复用风暴 / 防串包校验", lambda: test_fd_reuse_storm(args.host, args.port)),
+        ("2MB 大文件 sendfile 零拷贝 + SHA256 校验", lambda: test_sendfile_large_binary(args.host, args.port)),
+        ("sendfile 静态文件 + 动态 JSON 混合流水线", lambda: test_mixed_sendfile_and_json_pipeline(args.host, args.port)),
     ]
+    if args.binary:
+        tests.extend([
+            ("CLI 参数 (--help/--version/非法拦截)", lambda: test_cli_and_config_flags(args.binary)),
+            ("最大连接数精准限流 (503 拒流与恢复)", lambda: test_max_connections_limit(args.binary)),
+            ("类 Nginx 异步 Access Log 格式与落盘", lambda: test_access_log_output(args.binary)),
+        ])
     if args.with_timeout:
-        tests.append(("空闲连接超时断开 (>10s)", test_idle_timeout))
+        tests.append(("空闲连接超时断开 (>10s)", lambda: test_idle_timeout(args.host, args.port)))
 
     passed = 0
     failed = 0
@@ -490,7 +649,7 @@ def main() -> int:
     for name, fn in tests:
         t0 = time.monotonic()
         try:
-            fn(args.host, args.port)
+            fn()
             cost = (time.monotonic() - t0) * 1000
             print(f"  [PASS] {name} ({cost:.1f} ms)")
             passed += 1
