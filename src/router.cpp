@@ -5,13 +5,13 @@
 #include <climits>
 #include <cstdlib>
 #include <exception>
-#include <fstream>
+#include <fcntl.h>
+#include <memory>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 namespace {
-
-constexpr size_t kMaxStaticFileBytes = 16 * 1024 * 1024;  // 16 MB
 
 bool hasUnsafePathSegment(const std::string& path) {
     if (path.empty() || path[0] != '/') {
@@ -100,7 +100,7 @@ bool Router::serveStatic(const HttpRequest& req, HttpResponse& resp) const {
         return false;
     }
 
-    // 第一道防线：拦截明显的 .. / \ / \0 目录穿越尝试（即使目标不存在也拒绝探测）
+    // 第一道防线：拦截明显的 .. / \ / \0 目录穿越尝试
     if (hasUnsafePathSegment(req.path)) {
         resp.setError(403, "Forbidden path");
         return true;
@@ -114,7 +114,7 @@ bool Router::serveStatic(const HttpRequest& req, HttpResponse& resp) const {
     std::string candidate = canonicalStaticRoot_ + relPath;
     char resolved[PATH_MAX];
     if (::realpath(candidate.c_str(), resolved) == nullptr) {
-        return false;  // 文件不存在，交由外层返回 404
+        return false;
     }
 
     std::string canonicalFile(resolved);
@@ -122,62 +122,69 @@ bool Router::serveStatic(const HttpRequest& req, HttpResponse& resp) const {
                                     ? "/"
                                     : (canonicalStaticRoot_ + "/");
 
-    // 第二道防线：realpath 校验，彻底防止符号链接逃逸和任何编码绕过
+    // 第二道防线：realpath 规范路径校验，防止符号链接逃逸和编码绕过
     if (canonicalFile.rfind(allowedPrefix, 0) != 0) {
         resp.setError(403, "Access denied outside static root");
         return true;
     }
 
+    // 第三道防线：open + fstat 避免 stat 与 open 之间的 TOCTOU 竞态，并用 sendfile 零拷贝发送
+    int fd = ::open(canonicalFile.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        resp.setError(403, "Failed to open file");
+        return true;
+    }
+
     struct stat st{};
-    if (::stat(canonicalFile.c_str(), &st) != 0) {
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
         return false;
     }
+
     if (S_ISDIR(st.st_mode)) {
-        // 如果访问不带斜杠的子目录，尝试其下 index.html
+        ::close(fd);
         std::string idxCandidate = canonicalFile + "/index.html";
         if (::realpath(idxCandidate.c_str(), resolved) == nullptr) {
             resp.setError(403, "Directory listing is forbidden");
             return true;
         }
         canonicalFile = resolved;
-        if (canonicalFile.rfind(allowedPrefix, 0) != 0 ||
-            ::stat(canonicalFile.c_str(), &st) != 0 ||
-            !S_ISREG(st.st_mode)) {
+        if (canonicalFile.rfind(allowedPrefix, 0) != 0) {
+            resp.setError(403, "Access denied");
+            return true;
+        }
+        fd = ::open(canonicalFile.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            resp.setError(403, "Failed to open index file");
+            return true;
+        }
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
             resp.setError(403, "Access denied");
             return true;
         }
     } else if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
         resp.setError(403, "Unsupported file type");
         return true;
     }
 
-    if (static_cast<size_t>(st.st_size) > kMaxStaticFileBytes) {
-        resp.setError(413, "Static file exceeds limit");
-        return true;
-    }
-
-    std::ifstream ifs(canonicalFile, std::ios::in | std::ios::binary);
-    if (!ifs.is_open()) {
-        resp.setError(403, "Failed to open file");
-        return true;
-    }
-
-    std::string content;
-    content.resize(static_cast<size_t>(st.st_size));
-    if (st.st_size > 0) {
-        ifs.read(&content[0], st.st_size);
-        if (!ifs) {
-            resp.setError(500, "Failed to read file");
-            return true;
-        }
-    }
-
+    size_t fileSize = st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0;
     resp.setStatus(200);
     resp.setHeader("Content-Type", mimeType(canonicalFile));
     resp.setHeader("X-Content-Type-Options", "nosniff");
-    resp.setBody(std::move(content));
-    if (req.method == "HEAD") {
-        resp.setHeadOnly(true);
+
+    if (req.method == "HEAD" || fileSize == 0) {
+        // HEAD 或空文件无需保持文件句柄打开，直接设置 Content-Length 即可
+        ::close(fd);
+        resp.setHeader("Content-Length", std::to_string(fileSize));
+        resp.setBody("");
+        if (req.method == "HEAD") {
+            resp.setHeadOnly(true);
+        }
+    } else {
+        // 移交给 RAII FileHandle，后续在 SubReactor 中通过内核 sendfile() 零拷贝发送
+        resp.setFile(std::make_shared<FileHandle>(fd), fileSize);
     }
     return true;
 }
@@ -212,7 +219,6 @@ void Router::dispatch(const HttpRequest& req, HttpResponse& resp) const {
             return;
         }
 
-        // 路径存在但 HTTP 方法不被允许 -> 405 Method Not Allowed + Allow 头
         std::string allow;
         for (const auto& kv : methods) {
             if (!allow.empty()) allow += ", ";
@@ -223,7 +229,7 @@ void Router::dispatch(const HttpRequest& req, HttpResponse& resp) const {
         return;
     }
 
-    // 2. GET / HEAD 回退到静态文件服务
+    // 2. GET / HEAD 回退到零拷贝静态文件服务
     if (req.method == "GET" || req.method == "HEAD") {
         if (serveStatic(req, resp)) {
             return;

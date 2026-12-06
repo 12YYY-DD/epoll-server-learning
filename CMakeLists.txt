@@ -20,7 +20,10 @@ find_package(Threads REQUIRED)
 add_executable(server
     src/main.cpp
     src/reactor.cpp
+    src/sub_reactor.cpp
     src/connection.cpp
+    src/timer_heap.cpp
+    src/async_logger.cpp
     src/utils.cpp
     src/threadpool.cpp
     src/http_request.cpp

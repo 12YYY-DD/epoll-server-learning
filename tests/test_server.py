@@ -22,11 +22,14 @@ HTTP/1.1 服务器全场景底层 Socket 自动化测试套件（零第三方依
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
+import os
 import socket
 import struct
 import sys
 import time
+from pathlib import Path
 from typing import Dict, Tuple
 
 
@@ -378,6 +381,62 @@ def test_fd_reuse_storm(host: str, port: int) -> None:
             assert data["body"] == f"fresh-{i}", f"发生 fd 复用串包！实际收到: {data}"
 
 
+def test_sendfile_large_binary(host: str, port: int) -> None:
+    """生成 2MB 二进制文件验证 sendfile 零拷贝 + EAGAIN/EPOLLOUT 断点续传与 SHA256 逐字节一致。"""
+    www_dir = Path(__file__).resolve().parent.parent / "www"
+    tmp_file = www_dir / "_test_large_2mb.bin"
+    payload = os.urandom(2 * 1024 * 1024)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    tmp_file.write_bytes(payload)
+    try:
+        with open_conn(host, port, timeout=5.0) as s:
+            bs = BufferedSocket(s)
+            s.sendall(b"GET /_test_large_2mb.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            status, headers, body = bs.recv_exact_response(timeout=10.0)
+            assert status == 200, f"大文件下载期望 200，实际 {status}"
+            assert int(headers["content-length"]) == len(payload)
+            assert len(body) == len(payload), f"大小不符: {len(body)} != {len(payload)}"
+            actual_sha = hashlib.sha256(body).hexdigest()
+            assert actual_sha == expected_sha, "2MB sendfile 内容 SHA256 校验不一致！"
+
+            # 同一条 Keep-Alive 连接紧接着查询 /api/stats 验证 sendfile 计数与流对齐
+            s.sendall(b"GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st2, _, stats_body = bs.recv_exact_response(timeout=3.0)
+            assert st2 == 200
+            stats = json.loads(stats_body.decode("utf-8"))
+            assert stats.get("sendfile_count", 0) >= 1, f"sendfile_count 未递增: {stats}"
+            assert stats.get("sendfile_bytes", 0) >= len(payload), f"sendfile_bytes 异常: {stats}"
+    finally:
+        tmp_file.unlink(missing_ok=True)
+
+
+def test_mixed_sendfile_and_json_pipeline(host: str, port: int) -> None:
+    """在单条连接上混合粘包发送 sendfile 静态文件与内存 JSON 接口，验证队列无缝衔接与顺序正确。"""
+    pipeline = (
+        b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        b"GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    with open_conn(host, port, timeout=5.0) as s:
+        s.sendall(pipeline)
+        bs = BufferedSocket(s)
+
+        st1, h1, b1 = bs.recv_exact_response()
+        assert st1 == 200 and "text/html" in h1.get("content-type", "") and b"cpp-epoll-server" in b1
+
+        st2, h2, b2 = bs.recv_exact_response()
+        assert st2 == 200 and "application/json" in h2.get("content-type", "")
+        assert json.loads(b2.decode("utf-8"))["status"] == "ok"
+
+        st3, h3, b3 = bs.recv_exact_response()
+        assert st3 == 200 and "text/css" in h3.get("content-type", "") and b"--bg:" in b3
+
+        st4, h4, b4 = bs.recv_exact_response()
+        assert st4 == 200 and "application/json" in h4.get("content-type", "")
+        assert json.loads(b4.decode("utf-8"))["io_threads"] >= 1
+
+
 def test_idle_timeout(host: str, port: int) -> None:
     with open_conn(host, port) as s:
         s.settimeout(14.0)
@@ -418,6 +477,8 @@ def main() -> int:
         ("多客户端高并发 (40连接×3混合请求)", test_concurrent_clients),
         ("异常 RST 断连 / 防 SIGPIPE", test_abrupt_disconnect_sigpipe),
         ("高并发 fd 复用风暴 / 防串包校验", test_fd_reuse_storm),
+        ("2MB 大文件 sendfile 零拷贝 + SHA256 校验", test_sendfile_large_binary),
+        ("sendfile 静态文件 + 动态 JSON 混合流水线", test_mixed_sendfile_and_json_pipeline),
     ]
     if args.with_timeout:
         tests.append(("空闲连接超时断开 (>10s)", test_idle_timeout))

@@ -9,7 +9,9 @@ EXTRA_TEST_ARGS=("$@")
 PORT=8080
 LOG_DIR="$ROOT_DIR/logs"
 SERVER_LOG="$LOG_DIR/server_${MODE}_test.log"
+ASYNC_LOG="$LOG_DIR/async_${MODE}_test.log"
 mkdir -p "$LOG_DIR"
+rm -f "$ASYNC_LOG"
 
 "$ROOT_DIR/scripts/build.sh" "$MODE"
 
@@ -46,6 +48,7 @@ trap cleanup EXIT
 echo "[test] 启动服务端 ($BIN) -> 日志: $SERVER_LOG"
 export ASAN_OPTIONS="detect_leaks=1:halt_on_error=0:abort_on_error=0"
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=0"
+export LOG_FILE="$ASYNC_LOG"
 
 (cd "$ROOT_DIR" && exec "$BIN") >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
@@ -103,4 +106,10 @@ if [ "$TEST_EXIT" -ne 0 ] || [ "$SERVER_ALIVE" -ne 1 ] || [ "$SAN_ERROR" -ne 0 ]
     exit 1
 fi
 
-echo "[test] 全部测试通过且无 Sanitizer 报错！(mode=$MODE)"
+if [ ! -s "$ASYNC_LOG" ] || ! grep -q "Server stopped cleanly" "$ASYNC_LOG"; then
+    echo "[test] 错误: 异步日志文件校验失败 ($ASYNC_LOG)"
+    cat "$ASYNC_LOG" 2>/dev/null || true
+    exit 1
+fi
+
+echo "[test] 全部测试通过、异步日志落盘完整且无 Sanitizer 报错！(mode=$MODE)"

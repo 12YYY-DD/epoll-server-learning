@@ -75,13 +75,14 @@ int readEnvInt(const char* name, int fallback) {
 
 int main() {
     std::signal(SIGPIPE, SIG_IGN);
-    initLogLevelFromEnv();
+    initLoggingFromEnv();
 
     int port = readEnvInt("PORT", 8080);
-    size_t workers = static_cast<size_t>(readEnvInt("WORKERS", 4));
+    int ioThreadsCfg = readEnvInt("IO_THREADS", readEnvInt("WORKERS", 0));
 
+    int exitCode = 0;
     try {
-        Reactor reactor(port, workers);
+        Reactor reactor(port, static_cast<size_t>(ioThreadsCfg));
         Router router;
 
         const char* staticEnv = std::getenv("STATIC_DIR");
@@ -91,12 +92,12 @@ int main() {
             router.setStaticDir("../../www");
         }
 
-        // 1. 健康检查接口（极轻量内存响应，也便于压测对比）
+        // 1. 健康检查接口
         router.get("/api/health", [](const HttpRequest& /*req*/, HttpResponse& resp) {
-            resp.setJson(200, R"({"status":"ok","server":"cpp-epoll-server","version":"0.2"})");
+            resp.setJson(200, R"({"status":"ok","server":"cpp-epoll-server","version":"0.3"})");
         });
 
-        // 2. 实时状态监控接口（原子指标 + Linux /proc/self/status VmRSS）
+        // 2. 实时状态监控接口（包含主从 Reactor IO 线程数、sendfile 零拷贝指标与真实 VmRSS）
         router.get("/api/stats", [&reactor](const HttpRequest& /*req*/, HttpResponse& resp) {
             const ServerStats& st = reactor.stats();
             auto now = std::chrono::steady_clock::now();
@@ -106,21 +107,25 @@ int main() {
             std::ostringstream oss;
             oss << "{"
                 << "\"server\":\"cpp-epoll-server\","
-                << "\"version\":\"0.2\","
+                << "\"version\":\"0.3\","
+                << "\"architecture\":\"Main-Sub Reactor (One Loop Per Thread)\","
                 << "\"uptime_sec\":" << uptimeSec << ","
-                << "\"worker_threads\":" << st.workerThreads << ","
+                << "\"io_threads\":" << st.ioThreads << ","
+                << "\"worker_threads\":" << st.ioThreads << ","
                 << "\"active_connections\":" << st.activeConnections.load(std::memory_order_relaxed) << ","
                 << "\"total_connections\":" << st.totalConnections.load(std::memory_order_relaxed) << ","
                 << "\"total_requests\":" << st.totalRequests.load(std::memory_order_relaxed) << ","
                 << "\"responses_2xx\":" << st.responses2xx.load(std::memory_order_relaxed) << ","
                 << "\"responses_4xx\":" << st.responses4xx.load(std::memory_order_relaxed) << ","
                 << "\"responses_5xx\":" << st.responses5xx.load(std::memory_order_relaxed) << ","
+                << "\"sendfile_count\":" << st.sendfileCount.load(std::memory_order_relaxed) << ","
+                << "\"sendfile_bytes\":" << st.sendfileBytes.load(std::memory_order_relaxed) << ","
                 << "\"rss_kb\":" << rssKb
                 << "}";
             resp.setJson(200, oss.str());
         });
 
-        // 3. POST Echo 接口：验证请求体 Body 与 URL Query 解析
+        // 3. POST Echo 接口
         router.post("/api/echo", [](const HttpRequest& req, HttpResponse& resp) {
             std::ostringstream oss;
             oss << "{"
@@ -158,7 +163,10 @@ int main() {
     } catch (const std::exception& ex) {
         g_reactor.store(nullptr, std::memory_order_release);
         logMsg(LogLevel::ERROR, std::string("Fatal error: ") + ex.what());
-        return 1;
+        exitCode = 1;
     }
-    return 0;
+
+    // 优雅关闭异步日志后台线程，确保最后一条日志（含 Server stopped cleanly）完整落盘
+    shutdownLogging();
+    return exitCode;
 }

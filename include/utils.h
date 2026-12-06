@@ -14,6 +14,7 @@ bool isWouldBlock();
 
 void setLogLevel(LogLevel level);
 LogLevel getLogLevel();
-void initLogLevelFromEnv();
+void initLoggingFromEnv();
+void shutdownLogging();
 void logMsg(LogLevel level, const std::string& msg);
 void log(const std::string& level, const std::string& msg);

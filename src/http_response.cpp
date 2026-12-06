@@ -1,6 +1,14 @@
 #include "http_response.h"
 
+#include <unistd.h>
 #include <utility>
+
+FileHandle::~FileHandle() {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
 
 std::string HttpResponse::reasonPhrase(int code) {
     switch (code) {
@@ -34,7 +42,15 @@ void HttpResponse::setHeader(const std::string& key, const std::string& value) {
 }
 
 void HttpResponse::setBody(std::string body) {
+    file_.reset();
+    fileSize_ = 0;
     body_ = std::move(body);
+}
+
+void HttpResponse::setFile(std::shared_ptr<FileHandle> file, size_t fileSize) {
+    body_.clear();
+    file_ = std::move(file);
+    fileSize_ = fileSize;
 }
 
 void HttpResponse::setKeepAlive(bool keepAlive) {
@@ -77,9 +93,9 @@ void HttpResponse::setError(int code, const std::string& detail) {
         "<p>" + msg + "</p><hr><small>cpp-epoll-server</small></body></html>");
 }
 
-std::string HttpResponse::toString() const {
+std::string HttpResponse::toHeaderString() const {
     std::string response;
-    response.reserve(192 + (headOnly_ ? 0 : body_.size()));
+    response.reserve(192);
     response += "HTTP/1.1 " + std::to_string(statusCode_) + " " + statusMessage_ + "\r\n";
 
     bool hasContentLength = false;
@@ -92,17 +108,22 @@ std::string HttpResponse::toString() const {
         response += kv.first + ": " + kv.second + "\r\n";
     }
     if (!hasServer) {
-        response += "Server: cpp-epoll-server/0.2\r\n";
+        response += "Server: cpp-epoll-server/0.3\r\n";
     }
     if (!hasConnection) {
         response += keepAlive_ ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     }
     if (!hasContentLength) {
-        response += "Content-Length: " + std::to_string(body_.size()) + "\r\n";
+        response += "Content-Length: " + std::to_string(contentLength()) + "\r\n";
     }
 
     response += "\r\n";
-    if (!headOnly_) {
+    return response;
+}
+
+std::string HttpResponse::toString() const {
+    std::string response = toHeaderString();
+    if (!headOnly_ && !file_) {
         response += body_;
     }
     return response;

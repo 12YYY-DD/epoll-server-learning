@@ -1,41 +1,24 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
-#include <queue>
-#include <string>
-#include <unordered_map>
+#include <vector>
 
-#include "connection.h"
 #include "http_request.h"
 #include "http_response.h"
-#include "threadpool.h"
+#include "sub_reactor.h"
 
-struct ServerStats {
-    std::chrono::steady_clock::time_point startTime;
-    size_t workerThreads = 0;
-    std::atomic<uint64_t> activeConnections{0};
-    std::atomic<uint64_t> totalConnections{0};
-    std::atomic<uint64_t> totalRequests{0};
-    std::atomic<uint64_t> responses2xx{0};
-    std::atomic<uint64_t> responses4xx{0};
-    std::atomic<uint64_t> responses5xx{0};
-
-    explicit ServerStats(size_t workers)
-        : startTime(std::chrono::steady_clock::now()),
-          workerThreads(workers) {}
-};
-
+// 主 Reactor（Acceptor）：
+// 专职监听 listenfd 接收新 TCP 连接，以 Round-Robin 轮询方式分发给各个 SubReactor 线程。
 class Reactor {
 public:
-    using HttpHandler = std::function<void(const HttpRequest&, HttpResponse&)>;
+    using HttpHandler = SubReactor::HttpHandler;
 
-    explicit Reactor(int port, size_t workerThreads = 4);
+    // ioThreads == 0 时自动使用 CPU 核心数（兜底 4）
+    explicit Reactor(int port, size_t ioThreads = 0, int connTimeoutSec = 10);
     ~Reactor();
 
     Reactor(const Reactor&) = delete;
@@ -46,39 +29,21 @@ public:
 
     void run();
     void stop();
-    void addTask(std::function<void()> task);
 
 private:
-    int sockfd = -1;
-    int epfd = -1;
-    int wakeupFd = -1;
-    uint64_t nextConnId = 1;
-    std::atomic<bool> running{false};
+    int port_ = 8080;
+    int sockfd_ = -1;
+    int epfd_ = -1;
+    int wakeupFd_ = -1;
+    uint64_t nextConnId_ = 1;
+    size_t nextSubIdx_ = 0;
+    std::atomic<bool> running_{false};
 
     ServerStats stats_;
     HttpHandler httpHandler_;
-
-    std::unordered_map<int, std::shared_ptr<Connection>> conns;
-    std::queue<std::function<void()>> pendingTasks;
-    std::mutex taskMutex;
-    std::chrono::steady_clock::time_point lastTimeoutCheck;
-
-    // 声明在最后，确保即使在异常栈展开时也会最先停止工作线程，避免 UAF
-    ThreadPool pool;
+    std::vector<std::unique_ptr<SubReactor>> subReactors_;
 
     void wakeup();
     void handleAccept();
-    void handleRead(int fd);
-    void handleWrite(int fd);
     void handleWakeup();
-    void handlePendingTasks();
-    void deliverResponse(const std::shared_ptr<Connection>& conn,
-                         uint64_t seq,
-                         std::string payload,
-                         bool keepAlive);
-    void flushWriteBuffer(const std::shared_ptr<Connection>& conn);
-    void updateEpollWrite(const std::shared_ptr<Connection>& conn, bool enableWrite);
-    void recordStatusMetric(int statusCode);
-    void closeConnection(int fd);
-    void checkTimeouts();
 };

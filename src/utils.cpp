@@ -1,17 +1,19 @@
 #include "utils.h"
 
+#include "async_logger.h"
+
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <errno.h>
 #include <fcntl.h>
-#include <iostream>
-#include <mutex>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace {
 
 std::atomic<int> g_logLevel{static_cast<int>(LogLevel::INFO)};
-std::mutex g_logMutex;
 
 const char* levelToString(LogLevel level) {
     switch (level) {
@@ -31,14 +33,19 @@ LogLevel stringToLevel(const std::string& s) {
     return LogLevel::INFO;
 }
 
+long currentTid() {
+    thread_local long cachedTid = static_cast<long>(::syscall(SYS_gettid));
+    return cachedTid;
+}
+
 }  // namespace
 
 bool setNonBlocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
+    int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
         return false;
     }
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 bool isWouldBlock() {
@@ -53,23 +60,47 @@ LogLevel getLogLevel() {
     return static_cast<LogLevel>(g_logLevel.load(std::memory_order_relaxed));
 }
 
-void initLogLevelFromEnv() {
-    const char* env = std::getenv("LOG_LEVEL");
-    if (env != nullptr && env[0] != '\0') {
-        setLogLevel(stringToLevel(env));
+void initLoggingFromEnv() {
+    const char* levelEnv = std::getenv("LOG_LEVEL");
+    if (levelEnv != nullptr && levelEnv[0] != '\0') {
+        setLogLevel(stringToLevel(levelEnv));
     }
+    const char* fileEnv = std::getenv("LOG_FILE");
+    std::string logFile = (fileEnv != nullptr) ? std::string(fileEnv) : std::string();
+    AsyncLogger::instance().start(logFile, /*mirrorStdout=*/true, /*flushIntervalMs=*/500);
+}
+
+void shutdownLogging() {
+    AsyncLogger::instance().stop();
 }
 
 void logMsg(LogLevel level, const std::string& msg) {
     if (static_cast<int>(level) < g_logLevel.load(std::memory_order_relaxed)) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_logMutex);
-    std::ostream& os = (level == LogLevel::ERROR) ? std::cerr : std::cout;
-    os << "[" << levelToString(level) << "] " << msg << '\n';
-    if (level == LogLevel::ERROR) {
-        os.flush();
+
+    // 轻量时间戳（线程安全 localtime_r）+ 缓存的 Linux 线程 TID
+    std::time_t now = std::time(nullptr);
+    struct tm tmBuf{};
+    localtime_r(&now, &tmBuf);
+
+    char prefix[64];
+    int prefixLen = std::snprintf(
+        prefix, sizeof(prefix),
+        "%04d-%02d-%02d %02d:%02d:%02d [%s] [tid:%ld] ",
+        tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
+        tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec,
+        levelToString(level), currentTid());
+
+    std::string line;
+    line.reserve(static_cast<size_t>(prefixLen > 0 ? prefixLen : 0) + msg.size() + 1);
+    if (prefixLen > 0) {
+        line.append(prefix, static_cast<size_t>(prefixLen));
     }
+    line.append(msg);
+    line.push_back('\n');
+
+    AsyncLogger::instance().append(line.data(), line.size());
 }
 
 void log(const std::string& level, const std::string& msg) {
